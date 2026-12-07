@@ -115,6 +115,19 @@ Vorgaben ändern = einfach `config.xlsx` in Excel bearbeiten und speichern. Der 
 Lauf nutzt automatisch die neue Version – die Routine selbst muss **nicht** neu angelegt
 werden.
 
+### Alternativ: in der Web-App (Reiter „Config")
+Die App-Ansicht (GitHub Pages) hat einen Reiter **Config**: Reisen anlegen, ändern,
+(de)aktivieren, löschen sowie die allgemeinen Einstellungen. Gespeichert wird als
+`config.json` im GitHub-Repo (`github_pages_repo` aus `config-pfad.json`).
+
+- **Vorrang:** Liegt im Repo eine `config.json`, gilt **sie** – die `config.xlsx` wird dann
+  nicht mehr gelesen. Ist GitHub nicht erreichbar, nutzt der Lauf die zuletzt geladene
+  Kopie `config-web.json`. Gibt es im Repo keine `config.json`, gilt weiter die Excel-Datei.
+- **Speichern** braucht einmalig je Gerät einen GitHub-Zugang (Fine-grained Token, nur
+  dieses Repo, „Contents: Read and write"). Er wird nur im Browser gespeichert.
+- Die App prüft beim Speichern u. a., ob die Nächte ins Reisefenster passen.
+- Das Repo ist öffentlich: die `config.json` (Ziele, Zeiträume, Schwellen) ist für jeden lesbar.
+
 ### Reiter „Einstellungen" (zentral, gilt für alle Reisen)
 
 | Schlüssel | Bedeutung | Beispiel |
@@ -186,6 +199,7 @@ Neue Reise = einfach eine weitere Zeile in die Tabelle einfügen.
 | schneller Test (Browser sichtbar) | `python flugpreise.py --sichtbar --limit 4` |
 | Zeitplan ändern | `frequenz_stunden` / `verpasste_nachholen` in `config.xlsx` (Reiter „Einstellungen") anpassen, dann `register_task.ps1` erneut ausführen |
 | **Updates pausieren** (z. B. Präsentation, Reise gebucht) | PowerShell: `Disable-ScheduledTask -TaskName cron-urlaubspreise` – wieder einschalten mit `Enable-ScheduledTask -TaskName cron-urlaubspreise` (oder Aufgabenplanung → Rechtsklick auf den Task). **Solange pausiert, frieren Excel, HTML und App auf dem letzten Stand ein** – erkennbar am „Stand"-Zeitstempel in der App. |
+| **Alles zurücksetzen** (frisch beginnen, z. B. mit neuer Config) | Doppelklick auf `reset_jetzt.bat`: pausiert den Task, sichert `state.json`, `best-of-data.json`, `historie.json` und `lauf.log` als `*.bak-JJJJ-MM-TT_HHMM`, leert sie und fragt, ob gleich ein erster Lauf starten soll. Danach wird der Task wieder aktiviert (nur, wenn er vorher aktiv war). Bricht ab, wenn gerade eine Abfrage läuft. |
 
 ## Repository & Einrichtung auf neuem Rechner
 

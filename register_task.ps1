@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 # Zeitplan aus der Konfiguration (config.xlsx, Ort via config-pfad.json) - Laden ueber
 # die Python-Ladefunktion, damit die Parse-Logik nur an einer Stelle lebt.
-$py = "import sys; sys.path.insert(0, r'$dir'); import flugpreise; zp = flugpreise.lade_config(flugpreise.CONFIG)['job']['zeitplan']; print(str(zp['frequenz_stunden']) + ';' + str(zp['verpasste_nachholen']))"
+$py = "import sys; sys.path.insert(0, r'$dir'); import flugpreise; zp = flugpreise.lade_aktuelle_config()['job']['zeitplan']; print(str(zp['frequenz_stunden']) + ';' + str(zp['verpasste_nachholen']))"
 $vals = (& python -c $py | Select-Object -Last 1).Trim() -split ';'
 
 $freq = [int]$vals[0]

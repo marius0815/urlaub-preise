@@ -8,6 +8,7 @@ best-of-data.json
 
 # Maschinenspezifische Pfad-Konfiguration (Vorlage: config-pfad.beispiel.json)
 config-pfad.json
+config-web.json
 
 # Python / Tooling
 __pycache__/

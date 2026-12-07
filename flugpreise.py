@@ -65,6 +65,28 @@ def _liste(v):
     return [t.strip() for t in str(v or "").split(",") if t.strip()]
 
 
+def _naechte(v):
+    """Naechte 'min, max' tolerant lesen: '10-13', '10, 13', '10 bis 13', '10;13' oder eine
+    einzelne Zahl. Excel speichert '10,13' (deutsches Komma) als Dezimalzahl 10.13 und
+    '10-13' bzw. '8-11' als Datum - beides wird zurueckuebersetzt."""
+    if isinstance(v, (dt.datetime, dt.date)):
+        # Excel macht aus '8-11' ein Datum (08.11.) und aus '10-13' Monat/Jahr (Okt. 2013)
+        if v.day == 1 and v.year != dt.date.today().year:
+            v = f"{v.month}-{v.year % 100}"
+        else:
+            v = f"{v.day}-{v.month}"
+    elif isinstance(v, float) and not v.is_integer():
+        v = f"{v:.2f}".replace(".", ",")
+    elif isinstance(v, float):
+        v = int(v)
+    zahlen = [int(z) for z in re.findall(r"\d+", str(v or ""))]
+    if not zahlen:
+        return [7, 7]
+    if len(zahlen) == 1:
+        return [zahlen[0], zahlen[0]]
+    return sorted(zahlen[:2])
+
+
 def _ziele_mit_aufenthalt(v):
     """Zerlegt 'SFO (72), HNL(48), MNL' in (['SFO','HNL','MNL'], [72, 48, None]).
     Die Klammer-Angabe ist der Mindestaufenthalt in Stunden (Hopping); ohne Klammer None."""
@@ -85,7 +107,7 @@ def lade_config(pfad):
     und liefert dieselbe Struktur wie frueher die config.json. Ein .json-Pfad wird
     weiterhin direkt geladen (Fallback/Altbestand)."""
     if pfad.suffix.lower() == ".json":
-        return json.loads(pfad.read_text(encoding="utf-8-sig"))
+        return _normalisiere(json.loads(pfad.read_text(encoding="utf-8-sig")))
 
     from openpyxl import load_workbook
     # OneDrive/Excel koennen die Datei kurzzeitig sperren: ein paar Versuche mit Wartezeit
@@ -120,7 +142,7 @@ def lade_config(pfad):
             "typ": str(d.get("typ") or "return").strip().lower(),
             "ziele": ziele,
             "zeitraum": str(d.get("zeitraum") or "").strip(),
-            "naechte": [int(x) for x in _liste(d.get("naechte"))],
+            "naechte": _naechte(d.get("naechte")),
         }
         if k["typ"] == "hopping":
             # Mindestaufenthalt je Station in Stunden; ohne Klammer-Angabe gilt der Default
@@ -152,6 +174,71 @@ def lade_config(pfad):
         "max_laufzeit_min": int(einst.get("max_laufzeit_min", SOFT_DEADLINE_STANDARD_MIN)),
         "konstellationen": konstellationen,
     }
+
+def _gh_env(repo):
+    """Umgebung fuer gh-Aufrufe mit dem Token des Repo-Besitzers, unabhaengig davon,
+    welches gh-Konto gerade aktiv ist (fremdes Konto ohne Schreibrecht -> GitHub meldet 404).
+    None = aktives Konto verwenden."""
+    import subprocess
+    t = subprocess.run(["gh", "auth", "token", "--user", repo.split("/")[0]],
+                       capture_output=True, text=True, timeout=30,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+    if t.returncode == 0 and t.stdout.strip():
+        return {**os.environ, "GH_TOKEN": t.stdout.strip()}
+    return None
+
+
+WEB_CONFIG_DATEI = "config.json"            # im GitHub-Repo, wird von der Web-App gepflegt
+WEB_CONFIG_CACHE = BASE / "config-web.json"  # letzte erfolgreich geladene Kopie
+
+
+def hole_web_config(repo):
+    """Holt die von der Web-App gepflegte config.json aus dem GitHub-Repo.
+    Liefert (status, text): 'ok' mit Inhalt, 'fehlt' (noch keine Datei im Repo)
+    oder 'fehler' (kein Netz, gh fehlt, ...)."""
+    import subprocess
+    try:
+        r = subprocess.run(["gh", "api", f"repos/{repo}/contents/{WEB_CONFIG_DATEI}",
+                            "-H", "Accept: application/vnd.github.raw+json"],
+                           capture_output=True, timeout=60, env=_gh_env(repo),
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+    except Exception:
+        return "fehler", None
+    if r.returncode == 0:
+        return "ok", r.stdout.decode("utf-8")
+    if b"404" in r.stderr:
+        return "fehlt", None
+    return "fehler", None
+
+
+def lade_aktuelle_config():
+    """Quelle der Konfiguration: die config.json im GitHub-Repo (Web-App), sobald es
+    sie gibt. Ist GitHub nicht erreichbar, gilt die zuletzt geladene Kopie. Gibt es im
+    Repo (noch) keine config.json, gilt weiterhin die config.xlsx."""
+    repo = PFADE.get("github_pages_repo")
+    if repo:
+        status, text = hole_web_config(repo)
+        if status == "ok":
+            cfg = json.loads(text)
+            WEB_CONFIG_CACHE.write_text(text, encoding="utf-8")
+            return _normalisiere(cfg)
+        if status == "fehler" and WEB_CONFIG_CACHE.exists():
+            return _normalisiere(json.loads(WEB_CONFIG_CACHE.read_text(encoding="utf-8-sig")))
+    return lade_config(CONFIG)
+
+
+def _normalisiere(cfg):
+    """Gleiche Toleranz wie beim Excel-Import, damit die JSON-Config robust bleibt."""
+    for k in cfg.get("konstellationen", []):
+        k["naechte"] = _naechte(k.get("naechte"))
+        k.setdefault("typ", "return")
+        k.setdefault("aktiv", True)
+    cfg.setdefault("abflug", [])
+    cfg.setdefault("ausgaben", {}).setdefault("best_of_excel", {}).setdefault("n", 3)
+    cfg["ausgaben"].setdefault("log_datei", "lauf.log")
+    cfg.setdefault("job", {}).setdefault("zeitplan", {"frequenz_stunden": 1, "verpasste_nachholen": True})
+    return cfg
+
 
 # --- bekannter, funktionierender tfs-Bauplan (FRA->MBA, 2026-08-08 / 2026-08-22) ---
 # Zwei Legs mit FIXEN Feldlaengen: Datum (10), Flughafen (3). Daher Byte-Ersetzung moeglich.
@@ -600,7 +687,7 @@ def main():
     args = ap.parse_args()
 
     try:
-        cfg = lade_config(CONFIG)
+        cfg = lade_aktuelle_config()
     except PermissionError:
         # Config dauerhaft gesperrt (z. B. in Excel geoeffnet): sauber protokollieren
         # statt abstuerzen; der naechste stuendliche Lauf versucht es erneut.
@@ -897,7 +984,7 @@ def main():
     schreibe_excel(xlsx_path, gesamt, n_best, historie)
     schwellen = {k["name"]: k.get("schwelle_eur") for k in alle_konst}
     schreibe_html(html_path, gesamt, n_best, historie, schwellen)
-    schreibe_app_html(app_path, gesamt, n_best, historie, schwellen)
+    schreibe_app_html(app_path, gesamt, n_best, historie, schwellen, PFADE.get("github_pages_repo"))
     if PFADE.get("github_pages_repo"):
         veroeffentliche_html(app_path, PFADE["github_pages_repo"])
     print(f"Fertig. Abfragen: {gesamt_abfragen}.")
@@ -1257,6 +1344,21 @@ nav .ic{display:block;font-size:19px;line-height:1.25;}
 .seg{margin-left:auto;display:flex;border:1px solid var(--line);border-radius:999px;overflow:hidden;flex-shrink:0;}
 .seg button{background:none;border:none;font-size:13px;padding:5px 11px;color:var(--mut);cursor:pointer;}
 .seg button.on{background:var(--acc);color:#fff;}
+.form{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin:0 0 10px;}
+.form label{display:block;font-size:12.5px;color:var(--mut);margin:10px 0 3px;}
+.form label:first-child{margin-top:0;}
+.form input,.form select{width:100%;font:inherit;padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);}
+.form input[type=checkbox]{width:auto;margin-right:6px;}
+.form .zeile{display:flex;gap:8px;}
+.form .zeile>div{flex:1;min-width:0;}
+.form .hilfe{font-size:12px;color:var(--mut);margin:3px 0 0;}
+.knoepfe{display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 14px;}
+.btn{font:inherit;font-size:14px;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:8px;padding:7px 14px;cursor:pointer;}
+.btn.prim{background:var(--acc);border-color:var(--acc);color:#fff;}
+.btn.weg{color:var(--warn);}
+.fehler{background:var(--card);border:1px solid var(--warn);color:var(--warn);border-radius:10px;padding:8px 12px;margin:0 0 10px;font-size:13.5px;}
+.hinweis{color:var(--mut);font-size:12.5px;margin:4px 2px 12px;}
+.aus{opacity:.55;}
 </style>
 </head>
 <body>
@@ -1294,8 +1396,8 @@ function preisHtml(v){
   return '<div class="preis">' + eur(v.preis) + "</div>";
 }
 
-function kopf(titel, sub, zurueck){
-  const seg = '<div class="seg">' +
+function kopf(titel, sub, zurueck, ohneSeg){
+  const seg = ohneSeg ? "" : '<div class="seg">' +
     '<button' + (modus === "abs" ? ' class="on"' : "") + ' onclick="setModus(\\'abs\\')" title="Absolute Preise">&euro;</button>' +
     '<button' + (modus === "rel" ? ' class="on"' : "") + ' onclick="setModus(\\'rel\\')" title="Relativ zur Schwelle">&plusmn;</button></div>';
   H.innerHTML = (zurueck ? '<button class="back" onclick="history.back()">&#8249;</button>' : "") +
@@ -1371,19 +1473,31 @@ function vHistorie(){
 }
 
 function zeichneNav(akt){
-  N.innerHTML = [["#bestof","&#127942;","Best Of"],["#reisen","&#9992;&#65039;","Reisen"],["#historie","&#128197;","Historie"]]
+  N.innerHTML = [["#bestof","&#127942;","Best Of"],["#reisen","&#9992;&#65039;","Reisen"],["#historie","&#128197;","Historie"],["#cfg","&#9881;&#65039;","Config"]]
     .map(x => '<a href="' + x[0] + '" class="' + (akt === x[0].slice(1) ? "on" : "") + '"><span class="ic">' + x[1] + "</span>" + x[2] + "</a>").join("");
 }
 
+__CONFIG_JS__
+
 function render(){
   const h = (location.hash || "#bestof").slice(1);
-  if(h.indexOf("reise/") === 0){ zeichneNav("reisen"); vReise(parseInt(h.slice(6), 10)); }
+  M.oninput = null;
+  if(h === "cfg"){ zeichneNav("cfg"); vCfg(); }
+  else if(h.indexOf("cfg/") === 0){ zeichneNav("cfg"); vCfgForm(h.slice(4)); }
+  else if(h.indexOf("reise/") === 0){ zeichneNav("reisen"); vReise(parseInt(h.slice(6), 10)); }
   else if(h === "reisen"){ zeichneNav("reisen"); vReisen(); }
   else if(h === "historie"){ zeichneNav("historie"); vHistorie(); }
   else { zeichneNav("bestof"); vBestof(); }
   window.scrollTo(0, 0);
 }
-window.addEventListener("hashchange", render);
+// Ungespeicherte Formular-Eingaben nicht beim Wechseln der Ansicht verlieren
+let aktHash = location.hash, ignoriere = false;
+window.addEventListener("hashchange", () => {
+  if(ignoriere){ ignoriere = false; return; }
+  if(dirty && !confirm("Ungespeicherte Änderungen verwerfen?")){ ignoriere = true; location.hash = aktHash; return; }
+  dirty = false; aktHash = location.hash; render();
+});
+window.addEventListener("beforeunload", e => { if(dirty){ e.preventDefault(); e.returnValue = ""; } });
 render();
 </script>
 </body>
@@ -1391,7 +1505,237 @@ render();
 """
 
 
-def schreibe_app_html(app_path, best_pro_konst, n_best, historie=None, schwellen=None):
+# Config-Reiter der App (eigener Raw-String, damit die JS-Regexe unverfaelscht bleiben)
+_APP_CONFIG_JS = r"""// ---------- Konfiguration (wird als config.json im GitHub-Repo gespeichert) ----------
+const REPO = __REPO__, CFG_DATEI = "config.json";
+let C = null, cSha = null, cFehler = "", cLaedt = false, meldung = "", dirty = false;
+
+function tok(){ try{ return localStorage.getItem("gh_token") || ""; }catch(e){ return ""; } }
+function ghHead(){ const h = {"Accept": "application/vnd.github+json"}; if(tok()) h.Authorization = "Bearer " + tok(); return h; }
+function b64dec(s){ const bin = atob(s.replace(/\s/g, "")); return new TextDecoder().decode(Uint8Array.from(bin, c => c.charCodeAt(0))); }
+function b64enc(s){ let bin = ""; new TextEncoder().encode(s).forEach(b => bin += String.fromCharCode(b)); return btoa(bin); }
+const API = () => "https://api.github.com/repos/" + REPO + "/contents/" + CFG_DATEI;
+
+async function ladeCfg(){
+  if(!REPO){ cFehler = "Kein GitHub-Repo hinterlegt."; return; }
+  cLaedt = true; cFehler = "";
+  try{
+    const r = await fetch(API(), {headers: ghHead(), cache: "no-store"});
+    if(r.status === 404) cFehler = "Im Repo liegt noch keine config.json – bis dahin gilt die config.xlsx.";
+    else if(!r.ok) cFehler = "Laden fehlgeschlagen (HTTP " + r.status + ").";
+    else { const j = await r.json(); C = JSON.parse(b64dec(j.content)); cSha = j.sha; }
+  }catch(e){ cFehler = "Laden fehlgeschlagen: " + e.message; }
+  cLaedt = false;
+}
+
+async function speichereCfg(neu, nachricht){
+  if(!tok()) return "Zum Speichern zuerst unten auf der Config-Seite den GitHub-Zugang eintragen.";
+  try{
+    const r = await fetch(API(), {method: "PUT", headers: ghHead(), body: JSON.stringify({
+      message: "Config: " + nachricht, sha: cSha,
+      content: b64enc(JSON.stringify(neu, null, 2) + "\n")})});
+    if(r.status === 409 || r.status === 422) return "Die Config wurde inzwischen woanders geändert. Bitte „Neu laden“ und die Änderung wiederholen.";
+    if(r.status === 401 || r.status === 403 || r.status === 404) return "Kein Schreibrecht – GitHub-Zugang prüfen (HTTP " + r.status + ").";
+    if(!r.ok) return "Speichern fehlgeschlagen (HTTP " + r.status + ").";
+    cSha = (await r.json()).content.sha; C = neu;
+    meldung = "Gespeichert. Gilt ab dem nächsten Lauf.";
+    return "";
+  }catch(e){ return "Speichern fehlgeschlagen: " + e.message; }
+}
+
+// Laden bei Bedarf; danach neu zeichnen, falls man noch in der Config ist
+function cfgBereit(){
+  if(C || cFehler) return true;
+  if(!cLaedt) ladeCfg().then(() => { if((location.hash || "").indexOf("#cfg") === 0) render(); });
+  M.innerHTML = '<p class="leer">Lade Konfiguration …</p>';
+  return false;
+}
+
+// Zeitraum "dd.mm.yyyy-dd.mm.yyyy" (oder ISO) <-> zwei ISO-Daten fuer <input type=date>
+function zrIso(z){
+  const t = [...String(z || "").matchAll(/(\d{1,4})[.\-/](\d{1,2})[.\-/](\d{2,4})/g)].map(m => {
+    let a = m[1], b = m[2], c = m[3];
+    if(a.length === 4) return a + "-" + b.padStart(2, "0") + "-" + c.padStart(2, "0");
+    if(c.length === 2) c = "20" + c;
+    return c + "-" + b.padStart(2, "0") + "-" + a.padStart(2, "0");
+  });
+  return t.length === 2 ? t.sort() : ["", ""];
+}
+const isoDe = iso => iso.slice(8, 10) + "." + iso.slice(5, 7) + "." + iso.slice(0, 4);
+const tageZw = (a, b) => Math.round((new Date(b) - new Date(a)) / 864e5);
+const zielText = k => (k.ziele || []).map((z, i) => k.typ === "hopping" && k.min_aufenthalt_h && k.min_aufenthalt_h[i] != null ? z + " (" + k.min_aufenthalt_h[i] + ")" : z).join(", ");
+
+function vCfg(){
+  kopf("Konfiguration", REPO ? "gespeichert in " + REPO : "", false, true);
+  if(!cfgBereit()) return;
+  let html = meldung ? '<p class="hinweis" style="color:var(--ok-tx)">' + esc(meldung) + "</p>" : "";
+  meldung = "";
+  if(cFehler) html += '<div class="fehler">' + esc(cFehler) + "</div>";
+  if(C){
+    html += '<div class="knoepfe"><button class="btn prim" onclick="location.hash=\'#cfg/neu\'">+ Neue Reise</button>' +
+      '<button class="btn" onclick="location.hash=\'#cfg/allg\'">Allgemein</button>' +
+      '<button class="btn" onclick="neuLaden()">Neu laden</button></div>';
+    html += C.konstellationen.map((k, i) => {
+      const zr = zrIso(k.zeitraum);
+      return '<div class="card' + (k.aktiv ? "" : " aus") + '" style="cursor:pointer" onclick="location.hash=\'#cfg/' + i + '\'"><div>' +
+        '<p class="t">' + esc(k.name) + (k.aktiv ? "" : " &middot; inaktiv") + "</p>" +
+        '<p class="s">' + esc(zielText(k)) + (k.typ === "hopping" ? " &middot; Hopping" : "") + "</p>" +
+        '<p class="s">' + (zr[0] ? isoDe(zr[0]) + "&ndash;" + isoDe(zr[1]) : esc(k.zeitraum)) + " &middot; " + esc((k.naechte || []).join("–")) + " Nächte" +
+        (k.schwelle_eur != null ? " &middot; Schwelle " + eur(k.schwelle_eur) : "") + "</p></div>" +
+        '<div class="preis" style="color:var(--mut)">&#8250;</div></div>';
+    }).join("");
+  } else {
+    html += '<div class="knoepfe"><button class="btn" onclick="neuLaden()">Neu laden</button></div>';
+  }
+  html += '<p class="tag">GitHub-Zugang (zum Speichern)</p><div class="form">' +
+    (tok() ? '<p class="s" style="margin:0 0 8px">Auf diesem Gerät ist ein Zugang hinterlegt.</p>' : "") +
+    '<label for="f_tok">Fine-grained Token mit „Contents: Read and write“ nur für ' + esc(REPO || "das Repo") + "</label>" +
+    '<input id="f_tok" type="password" autocomplete="off" placeholder="github_pat_…">' +
+    '<p class="hilfe">Wird nur in diesem Browser gespeichert, nicht in der Seite.</p>' +
+    '<div class="knoepfe" style="margin-bottom:0"><button class="btn prim" onclick="setzeTok()">Zugang speichern</button>' +
+    (tok() ? '<button class="btn weg" onclick="loescheTok()">Zugang entfernen</button>' : "") + "</div></div>";
+  M.innerHTML = html;
+}
+function neuLaden(){ C = null; cFehler = ""; render(); }
+function setzeTok(){ const v = document.getElementById("f_tok").value.trim(); if(!v) return;
+  try{ localStorage.setItem("gh_token", v); }catch(e){} meldung = "Zugang gespeichert."; neuLaden(); }
+function loescheTok(){ if(!confirm("GitHub-Zugang auf diesem Gerät entfernen?")) return;
+  try{ localStorage.removeItem("gh_token"); }catch(e){} render(); }
+
+function feld(id, label, wert, typ, extra){
+  return '<label for="' + id + '">' + label + '</label><input id="' + id + '" type="' + (typ || "text") + '" value="' + esc(wert == null ? "" : wert) + '"' + (extra || "") + ">";
+}
+const wertVon = id => document.getElementById(id).value.trim();
+const zahlVon = id => wertVon(id) === "" ? null : Number(wertVon(id).replace(",", "."));
+
+function vCfgForm(arg){
+  if(arg === "allg") return vCfgAllg();
+  const neu = arg === "neu", i = parseInt(arg, 10);
+  kopf(neu ? "Neue Reise" : "Reise bearbeiten", "", true, true);
+  if(!cfgBereit()) return;
+  if(!C){ location.hash = "#cfg"; return; }
+  const k = neu ? {name: "", aktiv: true, typ: "return", ziele: [], zeitraum: "", naechte: [7, 14]} : C.konstellationen[i];
+  if(!k){ location.hash = "#cfg"; return; }
+  const zr = zrIso(k.zeitraum);
+  const nn = k.naechte || [7, 7];
+  M.innerHTML = '<div id="f_err"></div><div class="form">' +
+    feld("f_name", "Name", k.name) +
+    '<label><input id="f_aktiv" type="checkbox"' + (k.aktiv ? " checked" : "") + '>aktiv (wird abgefragt)</label>' +
+    '<label for="f_typ">Typ</label><select id="f_typ"><option value="return"' + (k.typ !== "hopping" ? " selected" : "") + '>Hin und zurück</option>' +
+    '<option value="hopping"' + (k.typ === "hopping" ? " selected" : "") + ">Hopping (Rundreise über mehrere Stationen)</option></select>" +
+    feld("f_ziele", "Ziele (Flughafen-Codes, mit Komma getrennt)", zielText(k)) +
+    '<p class="hilfe">z. B. „BKK, CNX“. Mehrere Flughäfen einer Stadt mit „/“: „SYD/AKL“. Hopping: Mindestaufenthalt in Stunden in Klammern, z. B. „HNL (48)“.</p>' +
+    '<div class="zeile"><div>' + feld("f_von", "Reisefenster von", zr[0], "date") + "</div><div>" + feld("f_bis", "bis", zr[1], "date") + "</div></div>" +
+    '<div class="zeile"><div>' + feld("f_nmin", "Nächte min.", nn[0], "number", ' min="1"') + "</div><div>" + feld("f_nmax", "Nächte max.", nn[1], "number", ' min="1"') + "</div></div>" +
+    '<p class="hilfe" id="f_info"></p>' +
+    '<div class="zeile"><div>' + feld("f_schwelle", "Schwelle (€)", k.schwelle_eur, "number", ' min="0"') + "</div><div>" +
+    feld("f_maxdauer", "Max. Flugdauer je Richtung (h)", k.max_flugdauer_h_pro_richtung, "number", ' min="1"') + "</div></div>" +
+    "</div>" +
+    '<div class="knoepfe"><button class="btn prim" onclick="speichereReise(' + (neu ? -1 : i) + ')">Speichern</button>' +
+    '<button class="btn" onclick="abbrechen()">Abbrechen</button>' +
+    (neu ? "" : '<button class="btn weg" onclick="loescheReise(' + i + ')">Löschen</button>') + "</div>";
+  const info = () => {
+    const a = wertVon("f_von"), e = wertVon("f_bis");
+    document.getElementById("f_info").textContent = a && e && e >= a ? "Das Reisefenster umfasst " + tageZw(a, e) + " Nächte." : "";
+  };
+  info();
+  M.oninput = () => { dirty = true; info(); };
+}
+function abbrechen(){ dirty = false; location.hash = "#cfg"; }
+
+function zeigeFehler(liste){
+  document.getElementById("f_err").innerHTML = liste.length ? '<div class="fehler">' + liste.map(esc).join("<br>") + "</div>" : "";
+  if(liste.length) window.scrollTo(0, 0);
+}
+
+function leseReise(i){
+  const f = [], k = Object.assign({}, i >= 0 ? C.konstellationen[i] : {});
+  k.name = wertVon("f_name");
+  k.aktiv = document.getElementById("f_aktiv").checked;
+  k.typ = wertVon("f_typ");
+  if(!k.name) f.push("Name fehlt.");
+  else if(C.konstellationen.some((x, j) => j !== i && x.name.toLowerCase() === k.name.toLowerCase())) f.push("Es gibt schon eine Reise „" + k.name + "“.");
+  const ziele = [], std = [];
+  wertVon("f_ziele").split(",").map(t => t.trim()).filter(Boolean).forEach(t => {
+    const m = t.match(/^(.*?)\s*\((\d+)\)$/);
+    const code = (m ? m[1] : t).toUpperCase().replace(/\s*\/\s*/g, "/");
+    if(!/^[A-Z]{3}(\/[A-Z]{3})*$/.test(code)) f.push("„" + t + "“ ist kein Flughafen-Code (3 Buchstaben).");
+    ziele.push(code); std.push(m ? parseInt(m[2], 10) : null);
+  });
+  if(!ziele.length) f.push("Mindestens ein Ziel angeben.");
+  k.ziele = ziele;
+  if(k.typ === "hopping") k.min_aufenthalt_h = std.map(h => h != null ? h : (C.hopping_min_aufenthalt_h || 48));
+  else delete k.min_aufenthalt_h;
+  const von = wertVon("f_von"), bis = wertVon("f_bis");
+  const nmin = zahlVon("f_nmin"), nmax = zahlVon("f_nmax");
+  if(!von || !bis) f.push("Reisefenster von/bis angeben.");
+  else if(bis < von) f.push("Das Reisefenster endet vor seinem Beginn.");
+  else if(bis < new Date().toISOString().slice(0, 10)) f.push("Das Reisefenster liegt in der Vergangenheit.");
+  if(!nmin || !nmax || nmin < 1 || nmax < 1) f.push("Nächte min./max. angeben (mindestens 1).");
+  else if(nmax < nmin) f.push("Nächte max. ist kleiner als Nächte min.");
+  else if(von && bis && bis >= von && k.typ !== "hopping" && nmin > tageZw(von, bis))
+    f.push("Mindestens " + nmin + " Nächte passen nicht ins Reisefenster (" + tageZw(von, bis) + " Nächte) – dann wird nichts abgefragt.");
+  if(von && bis) k.zeitraum = isoDe(von) + "-" + isoDe(bis);
+  k.naechte = [nmin, nmax];
+  const sw = zahlVon("f_schwelle"), md = zahlVon("f_maxdauer");
+  if(sw == null) delete k.schwelle_eur; else k.schwelle_eur = sw;
+  if(md == null) delete k.max_flugdauer_h_pro_richtung; else k.max_flugdauer_h_pro_richtung = md;
+  return [k, f];
+}
+
+async function speichereReise(i){
+  const r = leseReise(i), k = r[0];
+  zeigeFehler(r[1]); if(r[1].length) return;
+  const neu = JSON.parse(JSON.stringify(C));
+  if(i < 0) neu.konstellationen.push(k); else neu.konstellationen[i] = k;
+  const err = await speichereCfg(neu, (i < 0 ? "Reise angelegt: " : "Reise geändert: ") + k.name);
+  if(err){ zeigeFehler([err]); return; }
+  abbrechen();
+}
+
+async function loescheReise(i){
+  const name = C.konstellationen[i].name;
+  if(!confirm("Reise „" + name + "“ löschen? Ihre bisherigen Preise verschwinden beim nächsten Lauf.")) return;
+  const neu = JSON.parse(JSON.stringify(C));
+  neu.konstellationen.splice(i, 1);
+  const err = await speichereCfg(neu, "Reise gelöscht: " + name);
+  if(err){ zeigeFehler([err]); return; }
+  abbrechen();
+}
+
+function vCfgAllg(){
+  kopf("Allgemein", "", true, true);
+  if(!cfgBereit()) return;
+  if(!C){ location.hash = "#cfg"; return; }
+  M.innerHTML = '<div id="f_err"></div><div class="form">' +
+    feld("f_abflug", "Abflughäfen (mit Komma getrennt)", (C.abflug || []).join(", ")) +
+    feld("f_n", "Anzahl Angebote in „Best Of“", C.ausgaben.best_of_excel.n, "number", ' min="1"') +
+    feld("f_lz", "Max. Laufzeit je Reise (Minuten)", C.max_laufzeit_min, "number", ' min="5"') +
+    feld("f_hop", "Hopping: Standard-Mindestaufenthalt (Stunden)", C.hopping_min_aufenthalt_h, "number", ' min="1"') +
+    '<p class="hilfe">Der Zeitplan (stündlich) wird weiterhin über register_task.ps1 eingerichtet.</p></div>' +
+    '<div class="knoepfe"><button class="btn prim" onclick="speichereAllg()">Speichern</button>' +
+    '<button class="btn" onclick="abbrechen()">Abbrechen</button></div>';
+  M.oninput = () => { dirty = true; };
+}
+
+async function speichereAllg(){
+  const f = [], abflug = wertVon("f_abflug").split(",").map(t => t.trim().toUpperCase()).filter(Boolean);
+  abflug.forEach(a => { if(!/^[A-Z]{3}$/.test(a)) f.push("„" + a + "“ ist kein Flughafen-Code."); });
+  if(!abflug.length) f.push("Mindestens einen Abflughafen angeben.");
+  const n = zahlVon("f_n"), lz = zahlVon("f_lz"), hop = zahlVon("f_hop");
+  if(!n || n < 1) f.push("Anzahl Angebote angeben.");
+  if(!lz || lz < 5) f.push("Max. Laufzeit mindestens 5 Minuten.");
+  zeigeFehler(f); if(f.length) return;
+  const neu = JSON.parse(JSON.stringify(C));
+  neu.abflug = abflug; neu.ausgaben.best_of_excel.n = n; neu.max_laufzeit_min = lz;
+  if(hop) neu.hopping_min_aufenthalt_h = hop;
+  const err = await speichereCfg(neu, "Allgemeine Einstellungen");
+  if(err){ zeigeFehler([err]); return; }
+  abbrechen();
+}"""
+
+
+def schreibe_app_html(app_path, best_pro_konst, n_best, historie=None, schwellen=None, repo=None):
     """Schreibt die interaktive App-Ansicht (Tabs/Filter, braucht JavaScript) als
     eigene Datei; wird zusaetzlich als GitHub-Pages-Seite veroeffentlicht."""
     historie = historie or []
@@ -1409,7 +1753,10 @@ def schreibe_app_html(app_path, best_pro_konst, n_best, historie=None, schwellen
     payload = {"stand": stand, "n_best": n_best, "konstellationen": konst, "historie": historie}
     daten = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
     try:
-        app_path.write_text(_APP_VORLAGE.replace("__DATEN__", daten), encoding="utf-8")
+        html = (_APP_VORLAGE.replace("__CONFIG_JS__", _APP_CONFIG_JS)
+                .replace("__REPO__", json.dumps(repo))
+                .replace("__DATEN__", daten))  # Daten zuletzt: koennen keine Platzhalter einschleusen
+        app_path.write_text(html, encoding="utf-8")
     except PermissionError:
         print(f"[!] {app_path.name} ist gesperrt - App-HTML uebersprungen.")
 
@@ -1423,13 +1770,7 @@ def veroeffentliche_html(pfad, repo):
         body = {"message": "Stand " + dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "content": inhalt}
         # CREATE_NO_WINDOW: sonst blitzt bei jedem Lauf kurz ein Konsolenfenster auf
         kein_fenster = subprocess.CREATE_NO_WINDOW
-        # Mit dem Konto des Repo-Besitzers veroeffentlichen, unabhaengig davon, welches
-        # gh-Konto gerade aktiv ist (fremdes Konto ohne Schreibrecht -> GitHub meldet 404).
-        env = None
-        t = subprocess.run(["gh", "auth", "token", "--user", repo.split("/")[0]],
-                           capture_output=True, text=True, timeout=30, creationflags=kein_fenster)
-        if t.returncode == 0 and t.stdout.strip():
-            env = {**os.environ, "GH_TOKEN": t.stdout.strip()}
+        env = _gh_env(repo)  # Konto des Repo-Besitzers
         r = subprocess.run(["gh", "api", f"repos/{repo}/contents/index.html", "-q", ".sha"],
                            capture_output=True, text=True, timeout=60, creationflags=kein_fenster, env=env)
         if r.returncode == 0 and r.stdout.strip():
