@@ -33,6 +33,8 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
+import datenbank as db
+
 BASE = Path(__file__).resolve().parent
 
 
@@ -188,43 +190,17 @@ def _gh_env(repo):
     return None
 
 
-WEB_CONFIG_DATEI = "config.json"            # im GitHub-Repo, wird von der Web-App gepflegt
-WEB_CONFIG_CACHE = BASE / "config-web.json"  # letzte erfolgreich geladene Kopie
-
-
-def hole_web_config(repo):
-    """Holt die von der Web-App gepflegte config.json aus dem GitHub-Repo.
-    Liefert (status, text): 'ok' mit Inhalt, 'fehlt' (noch keine Datei im Repo)
-    oder 'fehler' (kein Netz, gh fehlt, ...)."""
-    import subprocess
-    try:
-        r = subprocess.run(["gh", "api", f"repos/{repo}/contents/{WEB_CONFIG_DATEI}",
-                            "-H", "Accept: application/vnd.github.raw+json"],
-                           capture_output=True, timeout=60, env=_gh_env(repo),
-                           creationflags=subprocess.CREATE_NO_WINDOW)
-    except Exception:
-        return "fehler", None
-    if r.returncode == 0:
-        return "ok", r.stdout.decode("utf-8")
-    if b"404" in r.stderr:
-        return "fehlt", None
-    return "fehler", None
-
-
 def lade_aktuelle_config():
-    """Quelle der Konfiguration: die config.json im GitHub-Repo (Web-App), sobald es
-    sie gibt. Ist GitHub nicht erreichbar, gilt die zuletzt geladene Kopie. Gibt es im
-    Repo (noch) keine config.json, gilt weiterhin die config.xlsx."""
-    repo = PFADE.get("github_pages_repo")
-    if repo:
-        status, text = hole_web_config(repo)
-        if status == "ok":
-            cfg = json.loads(text)
-            WEB_CONFIG_CACHE.write_text(text, encoding="utf-8")
-            return _normalisiere(cfg)
-        if status == "fehler" and WEB_CONFIG_CACHE.exists():
-            return _normalisiere(json.loads(WEB_CONFIG_CACHE.read_text(encoding="utf-8-sig")))
-    return lade_config(CONFIG)
+    """Konfiguration aus der Datenbank (gepflegt in der Desktop-App). Ist die Datenbank
+    noch leer, wird einmalig die bisherige Konfiguration uebernommen: zuletzt von der
+    Web-App geladene config-web.json, sonst config.xlsx."""
+    if db.ist_leer():
+        cache = BASE / "config-web.json"
+        if cache.exists():
+            db.importiere_config(_normalisiere(json.loads(cache.read_text(encoding="utf-8-sig"))))
+        elif CONFIG.exists():
+            db.importiere_config(lade_config(CONFIG))
+    return db.config_dict()
 
 
 def _normalisiere(cfg):
@@ -678,16 +654,45 @@ def _bepreise_feste_kette(page, k, abf, startdatum, stationen, maxdauer_min, sch
     }, n_abfragen, 0)
 
 
+def exportiere(veroeffentlichen=True):
+    """Alle Ausgaben aus der Datenbank erzeugen: best-of.xlsx, best-of.html, statische
+    Web-App (index.html + daten.json) im Zielordner und optional auf GitHub Pages.
+    Wird nach jedem Lauf und auf Knopfdruck aus der Desktop-App aufgerufen."""
+    cfg = db.config_dict()
+    aktive = [k for k in cfg["konstellationen"] if k.get("aktiv")]
+    n_best = cfg["ausgaben"]["best_of_excel"]["n"]
+    gesamt = db.bestpreise()
+    historie = db.tagesbestpreise(HISTORIE_TAGE)
+    schwellen = {k["name"]: k.get("schwelle_eur") for k in aktive}
+    ZIEL.mkdir(parents=True, exist_ok=True)
+    schreibe_excel(ZIEL / PFADE.get("best_of_datei", "best-of.xlsx"), gesamt, n_best, historie)
+    schreibe_html(ZIEL / PFADE.get("best_of_html", "best-of.html"), gesamt, n_best, historie, schwellen)
+    daten = baue_daten(gesamt, n_best, historie, schwellen)
+    schreibe_web(ZIEL, daten)
+    if veroeffentlichen and PFADE.get("github_pages_repo"):
+        veroeffentliche_web(PFADE["github_pages_repo"], daten)
+    return daten
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sichtbar", action="store_true", help="Browser sichtbar (Debug)")
     ap.add_argument("--reise", "--konstellation", dest="reise", help="nur diese Reise")
     ap.add_argument("--limit", type=int, default=0, help="max. Routen-Abfragen gesamt")
-    ap.add_argument("--schritt-tage", type=int, default=4, help="Abstand der Datums-Proben")
+    ap.add_argument("--schritt-tage", type=int, default=None,
+                    help="Abstand der Datums-Proben (Standard: Einstellung in der Desktop-App)")
+    ap.add_argument("--nur-export", action="store_true",
+                    help="nichts abfragen, nur Excel/HTML/statische Seite aus der Datenbank erzeugen")
+    ap.add_argument("--keine-veroeffentlichung", action="store_true", help="nicht nach GitHub Pages hochladen")
     args = ap.parse_args()
+    if args.nur_export:
+        exportiere(veroeffentlichen=not args.keine_veroeffentlichung)
+        return
 
     try:
         cfg = lade_aktuelle_config()
+        if args.schritt_tage is None:
+            args.schritt_tage = cfg.get("schritt_tage", 4)
     except PermissionError:
         # Config dauerhaft gesperrt (z. B. in Excel geoeffnet): sauber protokollieren
         # statt abstuerzen; der naechste stuendliche Lauf versucht es erneut.
@@ -701,26 +706,10 @@ def main():
     # den Lauf hart killt - Teilergebnis und Resume-Offset werden noch gesichert.
     soft_deadline_s = cfg.get("max_laufzeit_min", SOFT_DEADLINE_STANDARD_MIN) * 60
     schwelle_default = None
-    n_best = cfg["ausgaben"]["best_of_excel"].get("n", 3)
     log_path = BASE / cfg["ausgaben"].get("log_datei", "lauf.log")
     bereinige_marker(log_path)  # verwaiste LAEUFT-Zeilen abgewuergter Laeufe entfernen
+    db.bereinige_laeufe()       # dito in der Datenbank
     rolliere_log(log_path)      # Log rollierend halten (gleicher Zeitraum wie die Historie)
-    # Pfad der best-of.xlsx: Zielordner + Dateiname aus config-pfad.json;
-    # Fallback: Wert aus der Config (Altbestand) bzw. "best-of.xlsx".
-    xlsx_path = ZIEL / PFADE.get("best_of_datei", cfg["ausgaben"]["best_of_excel"].get("datei", "best-of.xlsx"))
-    xlsx_path.parent.mkdir(parents=True, exist_ok=True)
-    html_path = ZIEL / PFADE.get("best_of_html", "best-of.html")
-    app_path = ZIEL / PFADE.get("best_of_app", "best-of-app.html")
-    # Streunende Kopie am alten Standard-Ort entfernen, falls die Config woanders hinzeigt
-    alt_pfad = BASE / "best-of.xlsx"
-    if alt_pfad != xlsx_path and alt_pfad.exists():
-        try:
-            alt_pfad.unlink()
-        except PermissionError:
-            pass
-    data_path = BASE / "best-of-data.json"
-    hist_path = BASE / "historie.json"
-
     alle_konst = [k for k in cfg["konstellationen"] if k.get("aktiv")]
 
     if args.reise:
@@ -786,6 +775,8 @@ def main():
             marker_pos = schreibe_lauf_marker(
                 log_path, f"{zeit()} | {name} | Status: LAEUFT | Abfrage laeuft gerade ...")
 
+            lauf_id = db.lauf_beginnen(k.get("id"), name, "manuell" if args.reise else "task")
+            funde = []  # je abgefragter Kombination das beste gueltige Angebot -> Datenbank
             t0 = time.time()
             routen_gezaehlt = 0
             gueltige = 0
@@ -804,6 +795,8 @@ def main():
                 # Reise nicht abfragbar: protokollieren und im State abhaken, damit der
                 # naechste Lauf zur naechsten Reise weitergeht statt hier haengen zu bleiben.
                 ersetze_lauf_marker(log_path, marker_pos, f"{zeit()} | {name} | {zeile}")
+                st, _, txt = zeile.partition(" | ")
+                db.lauf_beenden(lauf_id, st.replace("Status: ", ""), hinweis=txt)
                 if not args.reise and heute is not None:
                     resume.pop(name, None)
                     state_path.write_text(json.dumps({
@@ -860,6 +853,7 @@ def main():
                         blockiert += n_blockiert
                         for kv in ketten.values():
                             gueltige += 1
+                            funde.append(kv)
                             route = f"{abf}->{kv['dest']}"
                             cur = best_pro_konst[name].get(route)
                             if cur is None or kv["preis"] < cur["preis"]:
@@ -885,11 +879,14 @@ def main():
                     best_rueck_item = min(rueck_valid, key=lambda x: x[0])
                     best_rueck, umstiege_rueck = best_rueck_item
                     naechte_real = (dt.date.fromisoformat(ret) - dt.date.fromisoformat(dep)).days
+                    combo_best = None
                     for a in angebote:
                         if a["dauer_hin_min"] > maxdauer_min:
                             continue  # Dauer-Filter (Hinflug): ungueltig
                         unter = (schwelle is not None and a["preis"] < schwelle)
                         gueltige += 1
+                        if combo_best is None or a["preis"] < combo_best["preis"]:
+                            combo_best = a
                         # bestes je Route merken
                         cur = best_pro_konst[name].get(route)
                         if cur is None or a["preis"] < cur["preis"]:
@@ -900,6 +897,12 @@ def main():
                                 "umstiege_hin": a["umstiege"], "umstiege_rueck": umstiege_rueck,
                                 "reisetage": naechte_real,
                                 "dep": dep, "ret": ret, "unter": unter}
+                    if combo_best:
+                        funde.append({"orig": orig, "dest": dest, "dep": dep, "ret": ret,
+                                      "preis": combo_best["preis"], "dauer_hin_min": combo_best["dauer_hin_min"],
+                                      "dauer_rueck_min": best_rueck, "umstiege_hin": combo_best["umstiege"],
+                                      "umstiege_rueck": umstiege_rueck, "airline": combo_best["airline"],
+                                      "url": search_url(orig, dest, dep, ret)})
             except Exception as e:
                 status = "FEHLER"
                 # nur erste Zeile, ohne mehrzeiligen Playwright-Call-Log
@@ -927,6 +930,9 @@ def main():
                 status = "TEILWEISE"
                 hinweis = (f"Soft-Zeitlimit {soft_deadline_s // 60} Min erreicht - "
                            f"Abfrage {neuer_offset}/{len(combos)} erreicht, Rest wird fortgesetzt")
+            db.speichere_angebote(lauf_id, k.get("id"), funde)
+            db.lauf_beenden(lauf_id, status if routen_gezaehlt else "UEBERSPRUNGEN", routen_gezaehlt,
+                            gueltige, blockiert, bestp, hinweis)
             # Nur loggen, wenn die Reise tatsaechlich abgefragt wurde.
             # Nicht behandelte (z. B. wegen --limit uebersprungene) erzeugen KEINE Zeile.
             # Die zu Beginn geschriebene 'LAEUFT'-Markerzeile wird hier ersetzt (bzw. entfernt).
@@ -956,71 +962,9 @@ def main():
 
         browser.close()
 
-    # Akkumulierten Stand laden, aktuelle Reise einmergen, Excel neu schreiben.
-    # Nur Reisen mit tatsaechlichen Ergebnissen ueberschreiben (leere Laeufe behalten alte Werte).
-    if data_path.exists():
-        gesamt = json.loads(data_path.read_text(encoding="utf-8"))
-    else:
-        gesamt = {}
-    for nm, routen in best_pro_konst.items():
-        if not routen:
-            continue
-        if start_offsets.get(nm, 0) == 0:
-            gesamt[nm] = routen   # frischer Voll-Durchlauf -> komplett ersetzen
-        else:
-            # Resume-Lauf: nur diesen Teil einmergen, je Route den besten Preis behalten.
-            ziel = gesamt.setdefault(nm, {})
-            for rt, off in routen.items():
-                if rt not in ziel or off["preis"] < ziel[rt]["preis"]:
-                    ziel[rt] = off
-    # Aus der Config entfernte/deaktivierte Reisen aus dem Akku-Speicher werfen,
-    # sonst bleiben sie als "Leichen" im Excel stehen und bekommen bei jedem Lauf nur einen
-    # frischen "Stand"-Zeitstempel (obwohl ihre Preise eingefroren sind).
-    aktive_namen = {k["name"] for k in alle_konst}
-    for nm in [n for n in gesamt if n not in aktive_namen]:
-        del gesamt[nm]
-    data_path.write_text(json.dumps(gesamt, ensure_ascii=False, indent=2), encoding="utf-8")
-    historie = update_historie(hist_path, best_pro_konst)
-    schreibe_excel(xlsx_path, gesamt, n_best, historie)
-    schwellen = {k["name"]: k.get("schwelle_eur") for k in alle_konst}
-    schreibe_html(html_path, gesamt, n_best, historie, schwellen)
-    schreibe_app_html(app_path, gesamt, n_best, historie, schwellen, PFADE.get("github_pages_repo"))
-    if PFADE.get("github_pages_repo"):
-        veroeffentliche_html(app_path, PFADE["github_pages_repo"])
+    # Bestpreise, Verlauf und alle Ausgaben werden aus der Datenbank abgeleitet.
+    exportiere(veroeffentlichen=not args.keine_veroeffentlichung)
     print(f"Fertig. Abfragen: {gesamt_abfragen}.")
-
-
-def update_historie(hist_path, best_pro_konst, tage=7):
-    """Pflegt eine rollierende 7-Tage-Historie: pro (Datum, Reise, Verbindung)
-    der beste Preis des Tages. Eintraege aelter als 'tage' Tage werden verworfen."""
-    heute = dt.date.today().isoformat()
-    if hist_path.exists():
-        hist = json.loads(hist_path.read_text(encoding="utf-8-sig"))
-    else:
-        hist = []
-    idx = {(r["datum"], r["konstellation"], r["route"]): r for r in hist}
-    for name, routen in best_pro_konst.items():
-        if not routen:
-            continue
-        for route, v in routen.items():
-            rec = {
-                "datum": heute, "konstellation": name, "route": route,
-                "orig": v["orig"], "dest": v["dest"], "preis": v["preis"],
-                "dep": v["dep"], "ret": v["ret"], "airline": v.get("airline", ""),
-                "umstiege_hin": v.get("umstiege_hin"), "umstiege_rueck": v.get("umstiege_rueck"),
-                "reisetage": v.get("reisetage"),
-            }
-            key = (heute, name, route)
-            if key in idx:
-                if v["preis"] < idx[key]["preis"]:
-                    idx[key].update(rec)
-            else:
-                idx[key] = rec
-                hist.append(rec)
-    grenze = (dt.date.today() - dt.timedelta(days=tage - 1)).isoformat()
-    hist = [r for r in hist if r["datum"] >= grenze]
-    hist_path.write_text(json.dumps(hist, ensure_ascii=False, indent=2), encoding="utf-8")
-    return hist
 
 
 def schreibe_excel(xlsx_path, best_pro_konst, n_best, historie=None):
@@ -1085,6 +1029,8 @@ def schreibe_excel(xlsx_path, best_pro_konst, n_best, historie=None):
         c.value = "Suche oeffnen"; c.hyperlink = url; c.font = link_font
 
     def fmt(minutes):
+        if minutes is None:
+            return ""
         return f"{minutes//60} Std. {minutes%60} Min."
 
     def datum(iso):
@@ -1306,441 +1252,18 @@ def schreibe_html(html_path, best_pro_konst, n_best, historie=None, schwellen=No
 # App-Ansicht: interaktive Ein-Datei-Anwendung (Tabs, Filter) fuer echte Browser.
 # Wird als best-of-app.html geschrieben und nach jedem Lauf als GitHub-Pages-Seite
 # (index.html) veroeffentlicht, damit sie auf dem Handy unter fester Adresse laeuft.
-_APP_VORLAGE = """<!doctype html>
-<html lang="de">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="default">
-<meta name="theme-color" content="#f5f4f0">
-<title>Urlaubspreise</title>
-<style>
-:root{--bg:#f5f4f0;--card:#ffffff;--text:#1a1a18;--mut:#6b6a64;--line:#e2e0d8;--acc:#0b5fa5;--ok-bg:#dcefdc;--ok-tx:#1f6b3a;--warn:#c00000;}
-@media(prefers-color-scheme:dark){:root{--bg:#161614;--card:#232320;--text:#ececea;--mut:#a3a29b;--line:#3a3936;--acc:#7db8e8;--ok-bg:#1f3a26;--ok-tx:#8fd3a0;--warn:#ff8a80;}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,"Segoe UI",Roboto,sans-serif;font-size:15px;}
-header{position:sticky;top:0;background:var(--card);border-bottom:1px solid var(--line);padding:10px 14px;z-index:2;display:flex;align-items:center;gap:6px;}
-header h1{font-size:17px;margin:0;font-weight:600;}
-header .stand{font-size:12px;color:var(--mut);margin:2px 0 0;}
-main{padding:10px 10px 80px;max-width:720px;margin:0 auto;}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin:0 0 8px;display:flex;justify-content:space-between;gap:10px;align-items:center;}
-.card .t{font-weight:600;font-size:15px;margin:0;}
-.card .s{font-size:12.5px;color:var(--mut);margin:2px 0 0;}
-.preis{font-size:17px;font-weight:700;white-space:nowrap;text-align:right;}
-.badge{display:inline-block;background:var(--ok-bg);color:var(--ok-tx);font-size:12px;border-radius:6px;padding:1px 7px;margin-top:4px;}
-.direkt{color:var(--warn);font-weight:600;}
-a.link{color:var(--acc);font-size:12.5px;}
-nav{position:fixed;bottom:0;left:0;right:0;background:var(--card);border-top:1px solid var(--line);display:flex;z-index:2;padding-bottom:env(safe-area-inset-bottom);}
-nav a{flex:1;text-align:center;padding:7px 0 9px;color:var(--mut);text-decoration:none;font-size:12px;}
-nav a.on{color:var(--acc);font-weight:600;}
-nav .ic{display:block;font-size:19px;line-height:1.25;}
-.chips{display:flex;gap:6px;overflow-x:auto;padding:2px 0 8px;}
-.chip{border:1px solid var(--line);background:var(--card);color:var(--mut);border-radius:999px;padding:4px 12px;font-size:13px;white-space:nowrap;}
-.chip.on{background:var(--acc);border-color:var(--acc);color:#fff;}
-.tag{font-size:12px;color:var(--mut);margin:14px 2px 6px;font-weight:600;}
-.back{background:none;border:none;font-size:26px;color:var(--acc);padding:0 8px 0 0;cursor:pointer;line-height:1;}
-.leer{color:var(--mut);text-align:center;padding:30px 0;}
-.seg{margin-left:auto;display:flex;border:1px solid var(--line);border-radius:999px;overflow:hidden;flex-shrink:0;}
-.seg button{background:none;border:none;font-size:13px;padding:5px 11px;color:var(--mut);cursor:pointer;}
-.seg button.on{background:var(--acc);color:#fff;}
-.form{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin:0 0 10px;}
-.form label{display:block;font-size:12.5px;color:var(--mut);margin:10px 0 3px;}
-.form label:first-child{margin-top:0;}
-.form input,.form select{width:100%;font:inherit;padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);}
-.form input[type=checkbox]{width:auto;margin-right:6px;}
-.form .zeile{display:flex;gap:8px;}
-.form .zeile>div{flex:1;min-width:0;}
-.form .hilfe{font-size:12px;color:var(--mut);margin:3px 0 0;}
-.knoepfe{display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 14px;}
-.btn{font:inherit;font-size:14px;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:8px;padding:7px 14px;cursor:pointer;}
-.btn.prim{background:var(--acc);border-color:var(--acc);color:#fff;}
-.btn.weg{color:var(--warn);}
-.fehler{background:var(--card);border:1px solid var(--warn);color:var(--warn);border-radius:10px;padding:8px 12px;margin:0 0 10px;font-size:13.5px;}
-.hinweis{color:var(--mut);font-size:12.5px;margin:4px 2px 12px;}
-.aus{opacity:.55;}
-</style>
-</head>
-<body>
-<header id="hdr"></header>
-<main id="main"></main>
-<nav id="nav"></nav>
-<script>
-const D = __DATEN__;
-D.konstellationen.forEach(k => k.routen.forEach(r => r.schwelle = k.schwelle));
-{ const s = {}; D.konstellationen.forEach(k => s[k.name] = k.schwelle);
-  D.historie.forEach(r => r.schwelle = (r.konstellation in s) ? s[r.konstellation] : null); }
-const M = document.getElementById("main"), H = document.getElementById("hdr"), N = document.getElementById("nav");
-const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const eur = p => Number(p).toLocaleString("de-DE") + " €";
-const fd = iso => iso ? iso.slice(8,10) + "." + iso.slice(5,7) + "." : "";
-const fdLang = iso => iso.slice(8,10) + "." + iso.slice(5,7) + "." + iso.slice(0,4);
-const fdau = mi => mi == null ? "" : Math.floor(mi/60) + "h" + String(mi%60).padStart(2,"0");
-const umst = u => u === 0 ? '<span class="direkt">direkt</span>' : (u == null ? "?" : u + " Stopp" + (u > 1 ? "s" : ""));
-const alle = D.konstellationen.flatMap(k => k.routen.map(r => Object.assign({konst: k.name}, r)));
-const NAMEN = [...new Set(D.historie.map(r => r.konstellation))];
-let hFilter = "";
-let modus = "abs";
-try{ modus = localStorage.getItem("preismodus") || "abs"; }catch(e){}
-
-function setModus(m){ modus = m; try{ localStorage.setItem("preismodus", m); }catch(e){} render(); }
-function sortKey(v){ return modus === "rel" ? (v.schwelle != null ? v.preis - v.schwelle : 1e12) : v.preis; }
-function relTxt(d){ return (d > 0 ? "+" : "") + Number(d).toLocaleString("de-DE") + " €"; }
-
-function preisHtml(v){
-  if(modus === "rel" && v.schwelle != null){
-    const d = v.preis - v.schwelle;
-    return '<div class="preis" style="color:' + (d <= 0 ? "var(--ok-tx)" : "var(--warn)") + '">' + relTxt(d) +
-      '<div style="font-size:12px;color:var(--mut);font-weight:400;">' + eur(v.preis) + "</div></div>";
-  }
-  return '<div class="preis">' + eur(v.preis) + "</div>";
-}
-
-function kopf(titel, sub, zurueck, ohneSeg){
-  const seg = ohneSeg ? "" : '<div class="seg">' +
-    '<button' + (modus === "abs" ? ' class="on"' : "") + ' onclick="setModus(\\'abs\\')" title="Absolute Preise">&euro;</button>' +
-    '<button' + (modus === "rel" ? ' class="on"' : "") + ' onclick="setModus(\\'rel\\')" title="Relativ zur Schwelle">&plusmn;</button></div>';
-  H.innerHTML = (zurueck ? '<button class="back" onclick="history.back()">&#8249;</button>' : "") +
-    '<div style="flex:1;min-width:0;"><h1>' + esc(titel) + "</h1>" + (sub ? '<p class="stand">' + esc(sub) + "</p>" : "") + "</div>" + seg;
-}
-
-function karte(v, mitKonst){
-  return '<div class="card"><div>' +
-    '<p class="t">' + esc(v.orig) + " &#8594; " + esc(v.dest) + (mitKonst ? " &middot; " + esc(v.konst) : "") + "</p>" +
-    '<p class="s">' + fd(v.dep) + "&ndash;" + fd(v.ret) + (v.reisetage ? " &middot; " + v.reisetage + " Tage" : "") + "</p>" +
-    (v.etappen ? v.etappen.map(e => '<p class="s">' + esc(e.von) + " &#8594; " + esc(e.nach) + " " + fd(e.datum) + " &middot; " + eur(e.preis) + " (" + umst(e.umstiege) + ")</p>").join("") :
-      '<p class="s">Hin ' + fdau(v.dauer_hin_min) + " (" + umst(v.umstiege_hin) + ") &middot; R&uuml;ck " + fdau(v.dauer_rueck_min) + " (" + umst(v.umstiege_rueck) + ")</p>") +
-    '<p class="s">' + esc(v.airline || "") + (v.url ? ' &middot; <a class="link" href="' + esc(v.url) + '" target="_blank" rel="noopener">Suche &ouml;ffnen</a>' : "") + "</p>" +
-    (v.unter ? '<span class="badge">unter Schwelle</span>' : "") +
-    "</div>" + preisHtml(v) + "</div>";
-}
-
-function vBestof(){
-  kopf("Urlaubspreise", "Stand " + D.stand + (modus === "rel" ? " · sortiert relativ zur Schwelle" : " · Top " + D.n_best));
-  const top = alle.slice().sort((a,b) => sortKey(a) - sortKey(b)).slice(0, D.n_best);
-  M.innerHTML = top.length ? top.map(v => karte(v, true)).join("") : '<p class="leer">Noch keine Daten.</p>';
-}
-
-function bestKey(k){ return k.routen.length ? sortKey(k.routen[0]) : 1e12; }
-
-function vReisen(){
-  kopf("Reisen", D.konstellationen.length + " Reisen");
-  const idx = D.konstellationen.map((k, i) => i);
-  if(modus === "rel") idx.sort((a,b) => bestKey(D.konstellationen[a]) - bestKey(D.konstellationen[b]));
-  M.innerHTML = idx.map(i => {
-    const k = D.konstellationen[i];
-    const best = k.routen.length ? k.routen[0] : null;
-    let ab = "&ndash;";
-    if(best){
-      if(modus === "rel" && best.schwelle != null){
-        ab = '<span style="color:' + (best.preis - best.schwelle <= 0 ? "var(--ok-tx)" : "var(--warn)") + '">ab ' + relTxt(best.preis - best.schwelle) + "</span>";
-      } else {
-        ab = "ab " + eur(best.preis);
-      }
-    }
-    return '<div class="card" style="cursor:pointer" onclick="location.hash=\\'#reise/' + i + '\\'">' +
-      '<div><p class="t">' + esc(k.name) + '</p><p class="s">' + k.routen.length + " Routen" + (k.schwelle ? " &middot; Schwelle " + eur(k.schwelle) : "") + "</p></div>" +
-      '<div class="preis">' + ab + ' <span style="color:var(--mut)">&#8250;</span></div></div>';
-  }).join("") || '<p class="leer">Noch keine Daten.</p>';
-}
-
-function vReise(i){
-  const k = D.konstellationen[i];
-  if(!k){ location.hash = "#reisen"; return; }
-  kopf(k.name, (k.schwelle ? "Schwelle " + eur(k.schwelle) + " · " : "") + "beste Verbindung je Route", true);
-  M.innerHTML = k.routen.map(v => karte(v, false)).join("") || '<p class="leer">Noch keine Daten.</p>';
-}
-
-function setF(i){ hFilter = i < 0 ? "" : NAMEN[i]; vHistorie(); }
-
-function histKarte(r){
-  return '<div class="card"><div>' +
-    '<p class="t">' + esc(r.orig) + " &#8594; " + esc(r.dest) + (hFilter ? "" : " &middot; " + esc(r.konstellation)) + "</p>" +
-    '<p class="s">' + fd(r.dep) + "&ndash;" + fd(r.ret) + " &middot; Hin " + umst(r.umstiege_hin) + " &middot; R&uuml;ck " + umst(r.umstiege_rueck) + "</p>" +
-    '<p class="s">' + esc(r.airline || "") + "</p>" +
-    "</div>" + preisHtml(r) + "</div>";
-}
-
-function vHistorie(){
-  kopf("Historie", "Tagesbestpreise der letzten 7 Tage");
-  const rows = D.historie.filter(r => !hFilter || r.konstellation === hFilter);
-  const tage = [...new Set(rows.map(r => r.datum))].sort().reverse();
-  let html = '<div class="chips"><button class="chip' + (hFilter ? "" : " on") + '" onclick="setF(-1)">Alle</button>' +
-    NAMEN.map((n, i) => '<button class="chip' + (hFilter === n ? " on" : "") + '" onclick="setF(' + i + ')">' + esc(n) + "</button>").join("") + "</div>";
-  html += tage.map(t => '<p class="tag">' + fdLang(t) + "</p>" +
-    rows.filter(r => r.datum === t).sort((a,b) => sortKey(a) - sortKey(b)).map(histKarte).join("")).join("");
-  M.innerHTML = tage.length ? html : html + '<p class="leer">Noch keine Historie.</p>';
-}
-
-function zeichneNav(akt){
-  N.innerHTML = [["#bestof","&#127942;","Best Of"],["#reisen","&#9992;&#65039;","Reisen"],["#historie","&#128197;","Historie"],["#cfg","&#9881;&#65039;","Config"]]
-    .map(x => '<a href="' + x[0] + '" class="' + (akt === x[0].slice(1) ? "on" : "") + '"><span class="ic">' + x[1] + "</span>" + x[2] + "</a>").join("");
-}
-
-__CONFIG_JS__
-
-function render(){
-  const h = (location.hash || "#bestof").slice(1);
-  M.oninput = null;
-  if(h === "cfg"){ zeichneNav("cfg"); vCfg(); }
-  else if(h.indexOf("cfg/") === 0){ zeichneNav("cfg"); vCfgForm(h.slice(4)); }
-  else if(h.indexOf("reise/") === 0){ zeichneNav("reisen"); vReise(parseInt(h.slice(6), 10)); }
-  else if(h === "reisen"){ zeichneNav("reisen"); vReisen(); }
-  else if(h === "historie"){ zeichneNav("historie"); vHistorie(); }
-  else { zeichneNav("bestof"); vBestof(); }
-  window.scrollTo(0, 0);
-}
-// Ungespeicherte Formular-Eingaben nicht beim Wechseln der Ansicht verlieren
-let aktHash = location.hash, ignoriere = false;
-window.addEventListener("hashchange", () => {
-  if(ignoriere){ ignoriere = false; return; }
-  if(dirty && !confirm("Ungespeicherte Änderungen verwerfen?")){ ignoriere = true; location.hash = aktHash; return; }
-  dirty = false; aktHash = location.hash; render();
-});
-window.addEventListener("beforeunload", e => { if(dirty){ e.preventDefault(); e.returnValue = ""; } });
-render();
-</script>
-</body>
-</html>
-"""
+# ---------- Web-Ausgabe: Daten (daten.json) getrennt von der Oberflaeche ----------
+# Die statische Seite liegt fertig in web/static/index.html und laedt daten.json.
+# Der Lauf schreibt nur noch die Daten; die Seite wird nur hochgeladen, wenn sie sich aendert.
+WEB_STATIC = BASE / "web" / "static" / "index.html"
+HISTORIE_TAGE = 30  # Verlauf in Excel/statischer Seite; die Datenbank behaelt alles
 
 
-# Config-Reiter der App (eigener Raw-String, damit die JS-Regexe unverfaelscht bleiben)
-_APP_CONFIG_JS = r"""// ---------- Konfiguration (wird als config.json im GitHub-Repo gespeichert) ----------
-const REPO = __REPO__, CFG_DATEI = "config.json";
-let C = null, cSha = null, cFehler = "", cLaedt = false, meldung = "", dirty = false;
-
-function tok(){ try{ return localStorage.getItem("gh_token") || ""; }catch(e){ return ""; } }
-function ghHead(){ const h = {"Accept": "application/vnd.github+json"}; if(tok()) h.Authorization = "Bearer " + tok(); return h; }
-function b64dec(s){ const bin = atob(s.replace(/\s/g, "")); return new TextDecoder().decode(Uint8Array.from(bin, c => c.charCodeAt(0))); }
-function b64enc(s){ let bin = ""; new TextEncoder().encode(s).forEach(b => bin += String.fromCharCode(b)); return btoa(bin); }
-const API = () => "https://api.github.com/repos/" + REPO + "/contents/" + CFG_DATEI;
-
-async function ladeCfg(){
-  if(!REPO){ cFehler = "Kein GitHub-Repo hinterlegt."; return; }
-  cLaedt = true; cFehler = "";
-  try{
-    const r = await fetch(API(), {headers: ghHead(), cache: "no-store"});
-    if(r.status === 404) cFehler = "Im Repo liegt noch keine config.json – bis dahin gilt die config.xlsx.";
-    else if(!r.ok) cFehler = "Laden fehlgeschlagen (HTTP " + r.status + ").";
-    else { const j = await r.json(); C = JSON.parse(b64dec(j.content)); cSha = j.sha; }
-  }catch(e){ cFehler = "Laden fehlgeschlagen: " + e.message; }
-  cLaedt = false;
-}
-
-async function speichereCfg(neu, nachricht){
-  if(!tok()) return "Zum Speichern zuerst unten auf der Config-Seite den GitHub-Zugang eintragen.";
-  try{
-    const r = await fetch(API(), {method: "PUT", headers: ghHead(), body: JSON.stringify({
-      message: "Config: " + nachricht, sha: cSha,
-      content: b64enc(JSON.stringify(neu, null, 2) + "\n")})});
-    if(r.status === 409 || r.status === 422) return "Die Config wurde inzwischen woanders geändert. Bitte „Neu laden“ und die Änderung wiederholen.";
-    if(r.status === 401 || r.status === 403 || r.status === 404) return "Kein Schreibrecht – GitHub-Zugang prüfen (HTTP " + r.status + ").";
-    if(!r.ok) return "Speichern fehlgeschlagen (HTTP " + r.status + ").";
-    cSha = (await r.json()).content.sha; C = neu;
-    meldung = "Gespeichert. Gilt ab dem nächsten Lauf.";
-    return "";
-  }catch(e){ return "Speichern fehlgeschlagen: " + e.message; }
-}
-
-// Laden bei Bedarf; danach neu zeichnen, falls man noch in der Config ist
-function cfgBereit(){
-  if(C || cFehler) return true;
-  if(!cLaedt) ladeCfg().then(() => { if((location.hash || "").indexOf("#cfg") === 0) render(); });
-  M.innerHTML = '<p class="leer">Lade Konfiguration …</p>';
-  return false;
-}
-
-// Zeitraum "dd.mm.yyyy-dd.mm.yyyy" (oder ISO) <-> zwei ISO-Daten fuer <input type=date>
-function zrIso(z){
-  const t = [...String(z || "").matchAll(/(\d{1,4})[.\-/](\d{1,2})[.\-/](\d{2,4})/g)].map(m => {
-    let a = m[1], b = m[2], c = m[3];
-    if(a.length === 4) return a + "-" + b.padStart(2, "0") + "-" + c.padStart(2, "0");
-    if(c.length === 2) c = "20" + c;
-    return c + "-" + b.padStart(2, "0") + "-" + a.padStart(2, "0");
-  });
-  return t.length === 2 ? t.sort() : ["", ""];
-}
-const isoDe = iso => iso.slice(8, 10) + "." + iso.slice(5, 7) + "." + iso.slice(0, 4);
-const tageZw = (a, b) => Math.round((new Date(b) - new Date(a)) / 864e5);
-const zielText = k => (k.ziele || []).map((z, i) => k.typ === "hopping" && k.min_aufenthalt_h && k.min_aufenthalt_h[i] != null ? z + " (" + k.min_aufenthalt_h[i] + ")" : z).join(", ");
-
-function vCfg(){
-  kopf("Konfiguration", REPO ? "gespeichert in " + REPO : "", false, true);
-  if(!cfgBereit()) return;
-  let html = meldung ? '<p class="hinweis" style="color:var(--ok-tx)">' + esc(meldung) + "</p>" : "";
-  meldung = "";
-  if(cFehler) html += '<div class="fehler">' + esc(cFehler) + "</div>";
-  if(C){
-    html += '<div class="knoepfe"><button class="btn prim" onclick="location.hash=\'#cfg/neu\'">+ Neue Reise</button>' +
-      '<button class="btn" onclick="location.hash=\'#cfg/allg\'">Allgemein</button>' +
-      '<button class="btn" onclick="neuLaden()">Neu laden</button></div>';
-    html += C.konstellationen.map((k, i) => {
-      const zr = zrIso(k.zeitraum);
-      return '<div class="card' + (k.aktiv ? "" : " aus") + '" style="cursor:pointer" onclick="location.hash=\'#cfg/' + i + '\'"><div>' +
-        '<p class="t">' + esc(k.name) + (k.aktiv ? "" : " &middot; inaktiv") + "</p>" +
-        '<p class="s">' + esc(zielText(k)) + (k.typ === "hopping" ? " &middot; Hopping" : "") + "</p>" +
-        '<p class="s">' + (zr[0] ? isoDe(zr[0]) + "&ndash;" + isoDe(zr[1]) : esc(k.zeitraum)) + " &middot; " + esc((k.naechte || []).join("–")) + " Nächte" +
-        (k.schwelle_eur != null ? " &middot; Schwelle " + eur(k.schwelle_eur) : "") + "</p></div>" +
-        '<div class="preis" style="color:var(--mut)">&#8250;</div></div>';
-    }).join("");
-  } else {
-    html += '<div class="knoepfe"><button class="btn" onclick="neuLaden()">Neu laden</button></div>';
-  }
-  html += '<p class="tag">GitHub-Zugang (zum Speichern)</p><div class="form">' +
-    (tok() ? '<p class="s" style="margin:0 0 8px">Auf diesem Gerät ist ein Zugang hinterlegt.</p>' : "") +
-    '<label for="f_tok">Fine-grained Token mit „Contents: Read and write“ nur für ' + esc(REPO || "das Repo") + "</label>" +
-    '<input id="f_tok" type="password" autocomplete="off" placeholder="github_pat_…">' +
-    '<p class="hilfe">Wird nur in diesem Browser gespeichert, nicht in der Seite.</p>' +
-    '<div class="knoepfe" style="margin-bottom:0"><button class="btn prim" onclick="setzeTok()">Zugang speichern</button>' +
-    (tok() ? '<button class="btn weg" onclick="loescheTok()">Zugang entfernen</button>' : "") + "</div></div>";
-  M.innerHTML = html;
-}
-function neuLaden(){ C = null; cFehler = ""; render(); }
-function setzeTok(){ const v = document.getElementById("f_tok").value.trim(); if(!v) return;
-  try{ localStorage.setItem("gh_token", v); }catch(e){} meldung = "Zugang gespeichert."; neuLaden(); }
-function loescheTok(){ if(!confirm("GitHub-Zugang auf diesem Gerät entfernen?")) return;
-  try{ localStorage.removeItem("gh_token"); }catch(e){} render(); }
-
-function feld(id, label, wert, typ, extra){
-  return '<label for="' + id + '">' + label + '</label><input id="' + id + '" type="' + (typ || "text") + '" value="' + esc(wert == null ? "" : wert) + '"' + (extra || "") + ">";
-}
-const wertVon = id => document.getElementById(id).value.trim();
-const zahlVon = id => wertVon(id) === "" ? null : Number(wertVon(id).replace(",", "."));
-
-function vCfgForm(arg){
-  if(arg === "allg") return vCfgAllg();
-  const neu = arg === "neu", i = parseInt(arg, 10);
-  kopf(neu ? "Neue Reise" : "Reise bearbeiten", "", true, true);
-  if(!cfgBereit()) return;
-  if(!C){ location.hash = "#cfg"; return; }
-  const k = neu ? {name: "", aktiv: true, typ: "return", ziele: [], zeitraum: "", naechte: [7, 14]} : C.konstellationen[i];
-  if(!k){ location.hash = "#cfg"; return; }
-  const zr = zrIso(k.zeitraum);
-  const nn = k.naechte || [7, 7];
-  M.innerHTML = '<div id="f_err"></div><div class="form">' +
-    feld("f_name", "Name", k.name) +
-    '<label><input id="f_aktiv" type="checkbox"' + (k.aktiv ? " checked" : "") + '>aktiv (wird abgefragt)</label>' +
-    '<label for="f_typ">Typ</label><select id="f_typ"><option value="return"' + (k.typ !== "hopping" ? " selected" : "") + '>Hin und zurück</option>' +
-    '<option value="hopping"' + (k.typ === "hopping" ? " selected" : "") + ">Hopping (Rundreise über mehrere Stationen)</option></select>" +
-    feld("f_ziele", "Ziele (Flughafen-Codes, mit Komma getrennt)", zielText(k)) +
-    '<p class="hilfe">z. B. „BKK, CNX“. Mehrere Flughäfen einer Stadt mit „/“: „SYD/AKL“. Hopping: Mindestaufenthalt in Stunden in Klammern, z. B. „HNL (48)“.</p>' +
-    '<div class="zeile"><div>' + feld("f_von", "Reisefenster von", zr[0], "date") + "</div><div>" + feld("f_bis", "bis", zr[1], "date") + "</div></div>" +
-    '<div class="zeile"><div>' + feld("f_nmin", "Nächte min.", nn[0], "number", ' min="1"') + "</div><div>" + feld("f_nmax", "Nächte max.", nn[1], "number", ' min="1"') + "</div></div>" +
-    '<p class="hilfe" id="f_info"></p>' +
-    '<div class="zeile"><div>' + feld("f_schwelle", "Schwelle (€)", k.schwelle_eur, "number", ' min="0"') + "</div><div>" +
-    feld("f_maxdauer", "Max. Flugdauer je Richtung (h)", k.max_flugdauer_h_pro_richtung, "number", ' min="1"') + "</div></div>" +
-    "</div>" +
-    '<div class="knoepfe"><button class="btn prim" onclick="speichereReise(' + (neu ? -1 : i) + ')">Speichern</button>' +
-    '<button class="btn" onclick="abbrechen()">Abbrechen</button>' +
-    (neu ? "" : '<button class="btn weg" onclick="loescheReise(' + i + ')">Löschen</button>') + "</div>";
-  const info = () => {
-    const a = wertVon("f_von"), e = wertVon("f_bis");
-    document.getElementById("f_info").textContent = a && e && e >= a ? "Das Reisefenster umfasst " + tageZw(a, e) + " Nächte." : "";
-  };
-  info();
-  M.oninput = () => { dirty = true; info(); };
-}
-function abbrechen(){ dirty = false; location.hash = "#cfg"; }
-
-function zeigeFehler(liste){
-  document.getElementById("f_err").innerHTML = liste.length ? '<div class="fehler">' + liste.map(esc).join("<br>") + "</div>" : "";
-  if(liste.length) window.scrollTo(0, 0);
-}
-
-function leseReise(i){
-  const f = [], k = Object.assign({}, i >= 0 ? C.konstellationen[i] : {});
-  k.name = wertVon("f_name");
-  k.aktiv = document.getElementById("f_aktiv").checked;
-  k.typ = wertVon("f_typ");
-  if(!k.name) f.push("Name fehlt.");
-  else if(C.konstellationen.some((x, j) => j !== i && x.name.toLowerCase() === k.name.toLowerCase())) f.push("Es gibt schon eine Reise „" + k.name + "“.");
-  const ziele = [], std = [];
-  wertVon("f_ziele").split(",").map(t => t.trim()).filter(Boolean).forEach(t => {
-    const m = t.match(/^(.*?)\s*\((\d+)\)$/);
-    const code = (m ? m[1] : t).toUpperCase().replace(/\s*\/\s*/g, "/");
-    if(!/^[A-Z]{3}(\/[A-Z]{3})*$/.test(code)) f.push("„" + t + "“ ist kein Flughafen-Code (3 Buchstaben).");
-    ziele.push(code); std.push(m ? parseInt(m[2], 10) : null);
-  });
-  if(!ziele.length) f.push("Mindestens ein Ziel angeben.");
-  k.ziele = ziele;
-  if(k.typ === "hopping") k.min_aufenthalt_h = std.map(h => h != null ? h : (C.hopping_min_aufenthalt_h || 48));
-  else delete k.min_aufenthalt_h;
-  const von = wertVon("f_von"), bis = wertVon("f_bis");
-  const nmin = zahlVon("f_nmin"), nmax = zahlVon("f_nmax");
-  if(!von || !bis) f.push("Reisefenster von/bis angeben.");
-  else if(bis < von) f.push("Das Reisefenster endet vor seinem Beginn.");
-  else if(bis < new Date().toISOString().slice(0, 10)) f.push("Das Reisefenster liegt in der Vergangenheit.");
-  if(!nmin || !nmax || nmin < 1 || nmax < 1) f.push("Nächte min./max. angeben (mindestens 1).");
-  else if(nmax < nmin) f.push("Nächte max. ist kleiner als Nächte min.");
-  else if(von && bis && bis >= von && k.typ !== "hopping" && nmin > tageZw(von, bis))
-    f.push("Mindestens " + nmin + " Nächte passen nicht ins Reisefenster (" + tageZw(von, bis) + " Nächte) – dann wird nichts abgefragt.");
-  if(von && bis) k.zeitraum = isoDe(von) + "-" + isoDe(bis);
-  k.naechte = [nmin, nmax];
-  const sw = zahlVon("f_schwelle"), md = zahlVon("f_maxdauer");
-  if(sw == null) delete k.schwelle_eur; else k.schwelle_eur = sw;
-  if(md == null) delete k.max_flugdauer_h_pro_richtung; else k.max_flugdauer_h_pro_richtung = md;
-  return [k, f];
-}
-
-async function speichereReise(i){
-  const r = leseReise(i), k = r[0];
-  zeigeFehler(r[1]); if(r[1].length) return;
-  const neu = JSON.parse(JSON.stringify(C));
-  if(i < 0) neu.konstellationen.push(k); else neu.konstellationen[i] = k;
-  const err = await speichereCfg(neu, (i < 0 ? "Reise angelegt: " : "Reise geändert: ") + k.name);
-  if(err){ zeigeFehler([err]); return; }
-  abbrechen();
-}
-
-async function loescheReise(i){
-  const name = C.konstellationen[i].name;
-  if(!confirm("Reise „" + name + "“ löschen? Ihre bisherigen Preise verschwinden beim nächsten Lauf.")) return;
-  const neu = JSON.parse(JSON.stringify(C));
-  neu.konstellationen.splice(i, 1);
-  const err = await speichereCfg(neu, "Reise gelöscht: " + name);
-  if(err){ zeigeFehler([err]); return; }
-  abbrechen();
-}
-
-function vCfgAllg(){
-  kopf("Allgemein", "", true, true);
-  if(!cfgBereit()) return;
-  if(!C){ location.hash = "#cfg"; return; }
-  M.innerHTML = '<div id="f_err"></div><div class="form">' +
-    feld("f_abflug", "Abflughäfen (mit Komma getrennt)", (C.abflug || []).join(", ")) +
-    feld("f_n", "Anzahl Angebote in „Best Of“", C.ausgaben.best_of_excel.n, "number", ' min="1"') +
-    feld("f_lz", "Max. Laufzeit je Reise (Minuten)", C.max_laufzeit_min, "number", ' min="5"') +
-    feld("f_hop", "Hopping: Standard-Mindestaufenthalt (Stunden)", C.hopping_min_aufenthalt_h, "number", ' min="1"') +
-    '<p class="hilfe">Der Zeitplan (stündlich) wird weiterhin über register_task.ps1 eingerichtet.</p></div>' +
-    '<div class="knoepfe"><button class="btn prim" onclick="speichereAllg()">Speichern</button>' +
-    '<button class="btn" onclick="abbrechen()">Abbrechen</button></div>';
-  M.oninput = () => { dirty = true; };
-}
-
-async function speichereAllg(){
-  const f = [], abflug = wertVon("f_abflug").split(",").map(t => t.trim().toUpperCase()).filter(Boolean);
-  abflug.forEach(a => { if(!/^[A-Z]{3}$/.test(a)) f.push("„" + a + "“ ist kein Flughafen-Code."); });
-  if(!abflug.length) f.push("Mindestens einen Abflughafen angeben.");
-  const n = zahlVon("f_n"), lz = zahlVon("f_lz"), hop = zahlVon("f_hop");
-  if(!n || n < 1) f.push("Anzahl Angebote angeben.");
-  if(!lz || lz < 5) f.push("Max. Laufzeit mindestens 5 Minuten.");
-  zeigeFehler(f); if(f.length) return;
-  const neu = JSON.parse(JSON.stringify(C));
-  neu.abflug = abflug; neu.ausgaben.best_of_excel.n = n; neu.max_laufzeit_min = lz;
-  if(hop) neu.hopping_min_aufenthalt_h = hop;
-  const err = await speichereCfg(neu, "Allgemeine Einstellungen");
-  if(err){ zeigeFehler([err]); return; }
-  abbrechen();
-}"""
-
-
-def schreibe_app_html(app_path, best_pro_konst, n_best, historie=None, schwellen=None, repo=None):
-    """Schreibt die interaktive App-Ansicht (Tabs/Filter, braucht JavaScript) als
-    eigene Datei; wird zusaetzlich als GitHub-Pages-Seite veroeffentlicht."""
+def baue_daten(best_pro_konst, n_best, historie=None, schwellen=None):
+    """Gemeinsames Datenformat fuer statische Seite und Desktop-App."""
     historie = historie or []
     schwellen = schwellen or {}
-    stand = dt.datetime.now().strftime("%d.%m.%Y %H:%M")
+    jetzt = dt.datetime.now()
     konst = []
     for name, routen in best_pro_konst.items():
         rr = []
@@ -1750,55 +1273,76 @@ def schreibe_app_html(app_path, best_pro_konst, n_best, historie=None, schwellen
             rr.append(r)
         konst.append({"name": name, "schwelle": schwellen.get(name), "routen": rr})
     konst.sort(key=lambda k: k["routen"][0]["preis"] if k["routen"] else 9e9)
-    payload = {"stand": stand, "n_best": n_best, "konstellationen": konst, "historie": historie}
-    daten = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    return {"stand": jetzt.strftime("%d.%m.%Y %H:%M"), "stand_iso": jetzt.isoformat(timespec="seconds"),
+            "n_best": n_best,
+            "konstellationen": konst, "historie": historie}
+
+
+def schreibe_web(ziel_dir, daten):
+    """daten.json + statische Seite in den Zielordner (lokal ansehbar, z. B. per Desktop-App)."""
     try:
-        html = (_APP_VORLAGE.replace("__CONFIG_JS__", _APP_CONFIG_JS)
-                .replace("__REPO__", json.dumps(repo))
-                .replace("__DATEN__", daten))  # Daten zuletzt: koennen keine Platzhalter einschleusen
-        app_path.write_text(html, encoding="utf-8")
+        (ziel_dir / "daten.json").write_text(json.dumps(daten, ensure_ascii=False), encoding="utf-8")
+        (ziel_dir / "index.html").write_bytes(WEB_STATIC.read_bytes())
+        alt = ziel_dir / "best-of-app.html"  # frueheres Format mit eingebetteten Daten
+        if alt.exists():
+            alt.unlink()
     except PermissionError:
-        print(f"[!] {app_path.name} ist gesperrt - App-HTML uebersprungen.")
+        print("[!] Web-Dateien im Zielordner gesperrt - uebersprungen.")
 
 
-def veroeffentliche_html(pfad, repo):
-    """Laedt die App-HTML als index.html in das GitHub-Repo hoch (GitHub Pages).
+def _git_blob_sha(inhalt):
+    import hashlib
+    return hashlib.sha1(b"blob %d\0" % len(inhalt) + inhalt).hexdigest()
+
+
+def veroeffentliche_datei(repo, pfad_im_repo, inhalt, nachricht):
+    """Laedt eine Datei per GitHub-API ins Repo, aber nur, wenn sie sich geaendert hat.
+    Liefert True (hochgeladen), False (unveraendert) oder None (Fehler).
     Fehler (kein Netz, gh fehlt, ...) brechen den Lauf nicht ab."""
     import subprocess
+    kein_fenster = subprocess.CREATE_NO_WINDOW  # sonst blitzt ein Konsolenfenster auf
     try:
-        inhalt = base64.b64encode(pfad.read_bytes()).decode()
-        body = {"message": "Stand " + dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "content": inhalt}
-        # CREATE_NO_WINDOW: sonst blitzt bei jedem Lauf kurz ein Konsolenfenster auf
-        kein_fenster = subprocess.CREATE_NO_WINDOW
         env = _gh_env(repo)  # Konto des Repo-Besitzers
-        r = subprocess.run(["gh", "api", f"repos/{repo}/contents/index.html", "-q", ".sha"],
-                           capture_output=True, text=True, timeout=60, creationflags=kein_fenster, env=env)
-        if r.returncode == 0 and r.stdout.strip():
-            body["sha"] = r.stdout.strip()
-        vorher = subprocess.run(["gh", "api", f"repos/{repo}/pages/builds/latest", "-q", ".status"],
-                                capture_output=True, text=True, timeout=60, creationflags=kein_fenster, env=env)
-        r = subprocess.run(["gh", "api", "-X", "PUT", f"repos/{repo}/contents/index.html", "--input", "-"],
-                           input=json.dumps(body), capture_output=True, text=True, timeout=120,
-                           creationflags=kein_fenster, env=env)
-        if r.returncode != 0 and '"sha"' in r.stderr:
-            # sha-Abfrage war fehlgeschlagen/leer (transient): einmal frisch holen und wiederholen
-            s2 = subprocess.run(["gh", "api", f"repos/{repo}/contents/index.html", "-q", ".sha"],
-                                capture_output=True, text=True, timeout=60, creationflags=kein_fenster, env=env)
-            if s2.returncode == 0 and s2.stdout.strip():
-                body["sha"] = s2.stdout.strip()
-                r = subprocess.run(["gh", "api", "-X", "PUT", f"repos/{repo}/contents/index.html", "--input", "-"],
-                                   input=json.dumps(body), capture_output=True, text=True, timeout=120,
-                                   creationflags=kein_fenster, env=env)
+        api = f"repos/{repo}/contents/{pfad_im_repo}"
+        r = subprocess.run(["gh", "api", api, "-q", ".sha"], capture_output=True, text=True,
+                           timeout=60, creationflags=kein_fenster, env=env)
+        sha = r.stdout.strip() if r.returncode == 0 else ""
+        if sha and sha == _git_blob_sha(inhalt):
+            return False
+        body = {"message": nachricht, "content": base64.b64encode(inhalt).decode()}
+        if sha:
+            body["sha"] = sha
+        r = subprocess.run(["gh", "api", "-X", "PUT", api, "--input", "-"], input=json.dumps(body),
+                           capture_output=True, text=True, timeout=120, creationflags=kein_fenster, env=env)
         if r.returncode != 0:
-            print(f"[!] Veroeffentlichung fehlgeschlagen: {r.stderr.strip()[:200]}")
-        elif vorher.returncode == 0 and vorher.stdout.strip() == "errored":
-            # Voriger Pages-Build war kaputt (GitHub-Infrastruktur): zusaetzlich zum
-            # automatischen Build des neuen Commits explizit einen Neuaufbau anstossen.
-            subprocess.run(["gh", "api", "-X", "POST", f"repos/{repo}/pages/builds"],
-                           capture_output=True, text=True, timeout=60, creationflags=kein_fenster, env=env)
-            print("Hinweis: voriger Pages-Build fehlgeschlagen - Neuaufbau angestossen.")
+            print(f"[!] Veroeffentlichung {pfad_im_repo} fehlgeschlagen: {r.stderr.strip()[:200]}")
+            return None
+        return True
     except Exception as e:
-        print(f"[!] Veroeffentlichung fehlgeschlagen: {str(e)[:200]}")
+        print(f"[!] Veroeffentlichung {pfad_im_repo} fehlgeschlagen: {str(e)[:200]}")
+        return None
+
+
+def veroeffentliche_web(repo, daten):
+    """Statische Seite (nur bei Aenderung) und aktuelle Daten nach GitHub Pages."""
+    import subprocess
+    stand = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    veroeffentliche_datei(repo, "index.html", WEB_STATIC.read_bytes(), "Web-App aktualisiert " + stand)
+    ok = veroeffentliche_datei(repo, "daten.json",
+                               json.dumps(daten, ensure_ascii=False).encode("utf-8"), "Stand " + stand)
+    if ok:
+        # Voriger Pages-Build kaputt (GitHub-Infrastruktur)? Dann Neuaufbau anstossen.
+        try:
+            env = _gh_env(repo)
+            v = subprocess.run(["gh", "api", f"repos/{repo}/pages/builds/latest", "-q", ".status"],
+                               capture_output=True, text=True, timeout=60,
+                               creationflags=subprocess.CREATE_NO_WINDOW, env=env)
+            if v.returncode == 0 and v.stdout.strip() == "errored":
+                subprocess.run(["gh", "api", "-X", "POST", f"repos/{repo}/pages/builds"],
+                               capture_output=True, text=True, timeout=60,
+                               creationflags=subprocess.CREATE_NO_WINDOW, env=env)
+        except Exception:
+            pass
 
 
 def baue_chart(ws, name, historie):

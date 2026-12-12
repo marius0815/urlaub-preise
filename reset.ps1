@@ -1,7 +1,8 @@
 # Setzt alle Laeufe zurueck, damit mit einer neuen Konfiguration frisch begonnen wird:
-# Tagesfortschritt (state.json), gesammelte Bestpreise (best-of-data.json),
-# 7-Tage-Historie (historie.json) und Log (lauf.log) werden mit Zeitstempel gesichert
-# (*.bak-JJJJ-MM-TT_HHMM) und dann entfernt. Excel/HTML/App erzeugt der naechste Lauf neu.
+# Preise und Laeufe in der Datenbank (urlaub.db, vorher als urlaub.db.bak-* gesichert),
+# Tagesfortschritt (state.json) und Log (lauf.log, als *.bak-* gesichert).
+# Reisen und Einstellungen bleiben erhalten. Excel/HTML/App erzeugt der naechste Lauf neu.
+# (Gleiche Funktion: Desktop-App -> System -> Zuruecksetzen.)
 # Der geplante Task wird waehrenddessen pausiert und danach nur wieder aktiviert,
 # wenn er vorher aktiv war.
 # Aufruf:  reset_jetzt.bat  (oder powershell -ExecutionPolicy Bypass -File reset.ps1)
@@ -9,7 +10,7 @@ $ErrorActionPreference = "Stop"
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $dir
 $TaskName = "cron-urlaubspreise"
-$dateien = "state.json", "best-of-data.json", "historie.json", "lauf.log"
+$dateien = "state.json", "lauf.log", "best-of-data.json", "historie.json"  # letzte zwei: Altbestand
 
 # Laeuft gerade eine Abfrage? Dann nicht dazwischenfunken.
 $laeuft = Get-CimInstance Win32_Process -Filter "Name like 'python%'" |
@@ -39,6 +40,9 @@ try {
         }
     }
     Write-Host "$n Datei(en) gesichert (*.bak-$stempel) und zurueckgesetzt."
+    $db = python -c "import datenbank; print(datenbank.reset_preise().name)"
+    if ($LASTEXITCODE -ne 0) { throw "Datenbank konnte nicht zurueckgesetzt werden." }
+    Write-Host "Preise und Laeufe in der Datenbank geleert (Sicherung: $db)."
 
     $antwort = Read-Host "Ersten Lauf jetzt starten? (j/n)"
     if ($antwort -match "^[jJyY]") {

@@ -14,3 +14,10 @@ config-web.json
 __pycache__/
 *.pyc
 .claude/
+
+# Datenbasis und Laufzeitdateien der Desktop-App
+urlaub.db
+urlaub.db-*
+urlaub.db.bak-*
+desktop-lauf.out
+config-web.json

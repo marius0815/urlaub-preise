@@ -19,42 +19,63 @@ nachgeholt.
 > Preise; headless läuft er unsichtbar im Hintergrund, ohne bei der Arbeit zu stören.
 > Preis dafür: der PC muss laufen.
 
-## Architektur (festgelegt)
+## Architektur (seit Dezember 2026)
+
+```
+ Desktop-App (desktop_starten.bat)          Hintergrund-Task (Windows-Aufgabenplanung)
+ http://localhost:8130                       flugpreise.py, stündlich
+   Reisen & Einstellungen pflegen  ─┐     ┌─  liest Reisen/Einstellungen
+   Preise, Verlauf, Läufe ansehen   ├──►  urlaub.db  ◄──┤  schreibt Preise + Läufe
+   Task/Läufe steuern, Export       ─┘   (SQLite)    └─  exportiert danach:
+                                                          best-of.xlsx, best-of.html,
+                                                          statische Seite (index.html + daten.json)
+                                                          → Zielordner + GitHub Pages (nur lesend)
+```
 
 | Aspekt | Entscheidung |
 |---|---|
-| Ausführung | **lokal** – Windows-Aufgabenplanung + headless Browser (Playwright/Chromium) |
-| Takt | **konfigurierbar**: tägliches Zeitfenster (von/bis) + Frequenz in Stunden (s. `job.zeitplan`) |
-| Verpasste Läufe | werden **nicht** nachgeholt (`verpasste_nachholen: false`); PC muss an sein |
-| Persistenz | **lokal** im Projektordner; GitHub optional zur Versionierung |
-| Zustellung | **passiv** – kein E-Mail/Push; Ergebnisse in `best-of.xlsx` / `preise.csv` selbst einsehen |
+| Datenbasis | **`urlaub.db`** (SQLite, Modul `datenbank.py`): Reisen, Einstellungen, **jede gefundene Verbindung mit Zeitstempel**, jeder Lauf. Bestpreise und Verlauf werden daraus abgeleitet; nichts wird überschrieben. |
+| Verwaltung | **Desktop-App** (`desktop/`, lokaler Webserver nur auf 127.0.0.1, keine Zusatzpakete). Einziger Ort zum Bearbeiten von Reisen und Einstellungen. |
+| Hintergrund | **Windows-Aufgabenplanung** startet `flugpreise.py` (headless Chromium/Playwright); läuft unabhängig davon, ob die Desktop-App offen ist. |
+| Handy | **Statische Seite** auf GitHub Pages (https://marius0815.github.io/urlaub-preise/), reines Abfallprodukt: `index.html` (fest, `web/static/`) + `daten.json` (je Lauf neu). Nur lesend. |
+| Alt-Konfiguration | `config.xlsx` wird nur noch **einmalig** beim ersten Start in die Datenbank übernommen. |
+
+## Desktop-App
+
+Start: Doppelklick auf **`desktop_starten.bat`** – öffnet http://localhost:8130 im Browser
+(Fenster offen lassen; Schließen beendet die App, nicht den Hintergrund-Task).
+
+| Bereich | Inhalt |
+|---|---|
+| Übersicht | Bestpreis je Reise gegen Schwelle, Hinweise (Task pausiert, Konfig-Probleme, veraltete Preise), letzte Läufe |
+| Reisen | Liste mit Suche/Filter, Sortieren per Ziehen (= Reihenfolge der Rotation), Sammelaktionen (aktivieren, deaktivieren, gemeinsames Reisefenster, löschen). Je Reise: Überblick mit Verlaufsdiagramm, **Bearbeiten mit Abfrage-Vorschau** (welche Datumspaare, wie viele Suchen, geschätzte Dauer; warnt, wenn Nächte nicht ins Fenster passen), Preiskalender, Läufe |
+| Preise | alle aktuellen Bestpreise, filter- und sortierbar, mit Alter der Preise |
+| Verlauf | Tagesbestpreise je Route oder je Reise über 7 Tage bis „alles" |
+| Läufe & Task | Task pausieren/aktivieren/neu einrichten, Lauf sofort starten (nächste Reise, bestimmte Reise, ganze Rotation) mit Live-Ausgabe, heutige Rotation, Lauf-Historie, Protokoll |
+| Einstellungen | Abflughäfen, Abstand der Abflugtage, Laufzeitlimit, Zeitplan |
+| Export & System | statische Seite erzeugen/veröffentlichen, Datenbank-Sicherungen anlegen/wiederherstellen, Preise & Läufe zurücksetzen |
 
 ## Dateien
 
-| Datei | Zweck | Verhalten |
-|---|---|---|
-| `config-pfad.json` | **Zentrale Pfad-Konfiguration**: `zielordner` = Ordner für alle Dateien (absolut oder relativ zum Projektordner), `config` und `best_of_datei` = Dateinamen **relativ zum Zielordner**. Aktueller Zielordner: `C:/Users/marius.neumann/OneDrive/Documents/Urlaub/Best-Of-Urlaub`. | – |
-| `config.xlsx` | Einzige Quelle der Vorgaben. **Hier pflegst du alles.** Reiter **„Reisen"** = Tabelle mit einer Zeile je Reise; Reiter **„Einstellungen"** = Schlüssel/Wert (Abflughäfen, Zeitplan, Pfade, n_best). Liegt im Zielordner (s. `config-pfad.json`). Eine `.json` wird als Altformat weiterhin akzeptiert. | – |
-| `preise.csv`  | Vollständige Preis-**Historie** für den Preisverlauf. | nur **anhängen** |
-| `best-of.xlsx`| **Best-of-Übersicht** mit mehreren Reitern (s. unten): „Best Of" global + ein Reiter je Reise. Immer nur aktuell beste Angebote, **keine** Historie. Liegt im Zielordner, Dateiname pflegbar in `config-pfad.json` → Schlüssel `best_of_datei`. | jeder Lauf **überschrieben** |
-| `best-of.html`| **Statische Lese-Ansicht** derselben Inhalte (ohne Charts, ohne JavaScript) – funktioniert auch in der iOS-Dateivorschau/OneDrive-Vorschau. Liegt im Zielordner, Dateiname pflegbar in `config-pfad.json` → `best_of_html`. | jeder Lauf **überschrieben** |
-| `best-of-app.html`| **Interaktive App-Ansicht** (Tabs „Best Of"/„Reisen"/„Historie", Filter; braucht JavaScript). Wird nach jedem Lauf automatisch als GitHub-Pages-Seite veröffentlicht: **https://marius0815.github.io/urlaub-preise/** (Repo in `config-pfad.json` → `github_pages_repo`; leer lassen = keine Veröffentlichung). Auf dem iPhone: Adresse in Safari öffnen → Teilen → „Zum Home-Bildschirm". | jeder Lauf **überschrieben + veröffentlicht** |
-| `lauf.log`    | **Lauf-Protokoll**: pro Ausführung ein Eintrag **je Reise** (Status, Treffer, günstigster Preis, Dauer). | **rollierend**: nur die letzten 7 Tage (wie die Historie) |
-| `README.md`   | Diese Anleitung. | – |
+| Datei | Zweck |
+|---|---|
+| `urlaub.db` | Datenbasis (nicht im Repo). Sicherungen: `urlaub.db.bak-*` |
+| `datenbank.py` | Schema und Zugriff auf die Datenbank |
+| `flugpreise.py` | Hintergrund-Lauf (Abfrage) und Export (`--nur-export`) |
+| `desktop/` | Desktop-App: `server.py` (API) + `web/` (Oberfläche) |
+| `web/static/index.html` | statische Handy-Seite (lädt `daten.json`) |
+| `config-pfad.json` | Zielordner für Ausgaben, GitHub-Pages-Repo |
+| `lauf.log` | Lauf-Protokoll, rollierend 7 Tage (die Läufe stehen zusätzlich vollständig in der Datenbank) |
+| Zielordner | `best-of.xlsx`, `best-of.html`, `index.html` + `daten.json` – bei jedem Lauf neu erzeugt |
 
 ## Ablauf eines Laufs
 
-Ein Lauf wird von der Windows-Aufgabenplanung gestartet und:
-
-1. liest `config.xlsx` ein (Abflughäfen, Reisen, Zeitplan).
-2. fragt für jede `aktiv: true`-Reise die Routen (Abflughäfen × Ziele) per
-   **headless Browser** auf Google Flights ab – datumsgenau.
-3. hängt die Ergebnisse mit Zeitstempel an `preise.csv` an (Historie).
-4. baut `best-of.xlsx` neu: je Reise die **Top N** günstigsten Angebote
-   (`n_best` aus `config.xlsx`, Standard 3). Angebote unter `Schwelle_EUR` werden markiert.
-5. baut `best-of.html` (statische Lese-Ansicht) und `best-of-app.html` (App-Ansicht) neu
-   und veröffentlicht die App-Ansicht als GitHub-Pages-Seite (s. Dateien-Tabelle).
-6. schreibt **je Reise einen Eintrag** in `lauf.log` (s. unten).
+1. liest Reisen und Einstellungen aus `urlaub.db`.
+2. fragt die nächste Reise der Tagesrotation per **headless Browser** auf Google Flights ab
+   (Abflughäfen × Ziele × Datumsproben) und speichert **je Kombination das beste Angebot** in der Datenbank.
+3. vermerkt den Lauf (Status, Suchen, Treffer, Bestpreis) in der Datenbank und in `lauf.log`.
+4. erzeugt aus der Datenbank `best-of.xlsx`, `best-of.html` und die statische Seite
+   und lädt `daten.json` (und `index.html`, falls geändert) nach GitHub Pages.
 
 ## Logging (`lauf.log`)
 
@@ -109,24 +130,15 @@ Die Datei wird bei jedem Lauf frisch erzeugt und enthält **nur aktuell gültige
 So zeigt „Best Of" die absoluten Top-Treffer, und jeder Reise-Reiter den Detail-Überblick,
 welche Route innerhalb der Reise gerade am günstigsten ist.
 
-## Vorgaben pflegen
+## Vorgaben pflegen (Altformat `config.xlsx`)
+
+> Seit Dezember 2026 werden Reisen und Einstellungen in der **Desktop-App** gepflegt. Die
+> `config.xlsx` wird nur beim allerersten Start in die Datenbank übernommen; die folgende
+> Beschreibung gilt für diese Übernahme.
 
 Vorgaben ändern = einfach `config.xlsx` in Excel bearbeiten und speichern. Der nächste
 Lauf nutzt automatisch die neue Version – die Routine selbst muss **nicht** neu angelegt
 werden.
-
-### Alternativ: in der Web-App (Reiter „Config")
-Die App-Ansicht (GitHub Pages) hat einen Reiter **Config**: Reisen anlegen, ändern,
-(de)aktivieren, löschen sowie die allgemeinen Einstellungen. Gespeichert wird als
-`config.json` im GitHub-Repo (`github_pages_repo` aus `config-pfad.json`).
-
-- **Vorrang:** Liegt im Repo eine `config.json`, gilt **sie** – die `config.xlsx` wird dann
-  nicht mehr gelesen. Ist GitHub nicht erreichbar, nutzt der Lauf die zuletzt geladene
-  Kopie `config-web.json`. Gibt es im Repo keine `config.json`, gilt weiter die Excel-Datei.
-- **Speichern** braucht einmalig je Gerät einen GitHub-Zugang (Fine-grained Token, nur
-  dieses Repo, „Contents: Read and write"). Er wird nur im Browser gespeichert.
-- Die App prüft beim Speichern u. a., ob die Nächte ins Reisefenster passen.
-- Das Repo ist öffentlich: die `config.json` (Ziele, Zeiträume, Schwellen) ist für jeden lesbar.
 
 ### Reiter „Einstellungen" (zentral, gilt für alle Reisen)
 
