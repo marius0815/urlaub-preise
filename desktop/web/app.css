@@ -167,3 +167,4 @@ pre.konsole{background:#111;color:#d8d8d2;border-radius:8px;padding:10px 12px;ma
 .toast{background:var(--flaeche);border:1px solid var(--linie);border-left:4px solid var(--akzent);border-radius:8px;padding:9px 14px;box-shadow:0 6px 20px rgba(0,0,0,.15);max-width:420px;white-space:pre-line}
 .toast.gut{border-left-color:var(--gut)}.toast.schlecht{border-left-color:var(--schlecht)}
 .lade{color:var(--mut);padding:30px;text-align:center}
+.chip-cb{display:inline-flex;gap:4px;align-items:center;font-size:12.5px;border:1px solid var(--linie);border-radius:999px;padding:3px 9px;background:var(--flaeche);cursor:pointer}

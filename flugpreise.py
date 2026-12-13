@@ -416,6 +416,90 @@ def datums_proben(zeitraum, naechte, schritt_tage=4):
     return paare
 
 
+def raster_kacheln(von, bis, nmin, nmax, heute=None):
+    """Mittelpunkte (dep, ret) fuer Datumsraster-Abfragen. Google liefert je Abfrage ein
+    7x7-Raster (Abflug +-3 Tage x Rueckflug +-3 Tage). Die Kacheln decken ALLE Varianten
+    ab: jeder Abflugtag im Fenster x jede Naechtezahl nmin..nmax, Rueckflug im Fenster."""
+    heute = heute or dt.date.today()
+    erster = max(von, heute + dt.timedelta(days=1))
+    offen = {(erster + dt.timedelta(days=i), erster + dt.timedelta(days=i + n))
+             for i in range(max(0, (bis - erster).days + 1)) for n in range(nmin, nmax + 1)
+             if erster + dt.timedelta(days=i + n) <= bis}
+    kacheln = []
+    while offen:
+        d0, r0 = min(offen)
+        kacheln.append((d0 + dt.timedelta(days=3), r0 + dt.timedelta(days=3)))
+        offen = {(d, r) for d, r in offen
+                 if not (0 <= (d - d0).days <= 6 and 0 <= (r - r0).days <= 6)}
+    return kacheln
+
+
+def varianten(von, bis, nmin, nmax, heute=None):
+    """Alle gueltigen (dep, ret)-Paare im Fenster (Abflug ab morgen)."""
+    heute = heute or dt.date.today()
+    erster = max(von, heute + dt.timedelta(days=1))
+    return [(erster + dt.timedelta(days=i), erster + dt.timedelta(days=i + n))
+            for i in range(max(0, (bis - erster).days + 1)) for n in range(nmin, nmax + 1)
+            if erster + dt.timedelta(days=i + n) <= bis]
+
+
+def _parse_raster(text):
+    """GetCalendarGrid-Antwort (batchexecute) -> [(dep, ret, preis)]."""
+    zellen = []
+    for zeile in text.splitlines():
+        if not zeile.startswith('[["wrb.fr"'):
+            continue
+        try:
+            innen = json.loads(json.loads(zeile)[0][2])
+        except (ValueError, TypeError, IndexError):
+            continue
+        for e in (innen[1] if len(innen) > 1 and innen[1] else []):
+            try:
+                preis = e[2][0][1]
+            except (TypeError, IndexError):
+                preis = None
+            if isinstance(preis, (int, float)) and 30 <= preis <= 50000:
+                zellen.append((e[0], e[1], int(preis)))
+    return zellen
+
+
+def query_raster(page, orig, dest, dep, ret):
+    """Datumsraster um (dep, ret): oeffnet die Suche, klickt 'Kalender' und liest die
+    Antwort von GetCalendarGrid mit. None = nichts erhalten (blockiert/geaendert)."""
+    url = search_url(orig, dest, dep, ret)
+    for versuch in range(2):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(2000)
+            handle_consent(page)
+            knopf = page.get_by_role("button", name="Kalender").first
+            for _ in range(2):  # Google zeigt gelegentlich "Es ist ein Fehler aufgetreten / Neu laden"
+                try:
+                    knopf.wait_for(state="visible", timeout=20000)
+                    break
+                except Exception:
+                    neu = page.get_by_role("button", name="Neu laden")
+                    if not neu.count():
+                        raise
+                    neu.first.click()
+            knopf.wait_for(state="visible", timeout=5000)
+            with page.expect_response(lambda r: "GetCalendarGrid" in r.url, timeout=25000) as info:
+                knopf.click()
+            zellen = _parse_raster(info.value.text())
+            page.keyboard.press("Escape")
+            if zellen:
+                return zellen
+        except Exception:
+            pass
+        page.wait_for_timeout(2000 + 2000 * versuch)
+    return None
+
+
+def _airline(text):
+    """'KLM, Kenya AirwaysDurchgefuehrt von KLM Cityhopper' -> 'KLM, Kenya Airways'."""
+    return re.split(r"Durchgef|Operated by", text)[0].strip(" ,·")[:60]
+
+
 _DUR = re.compile(r"(\d+)\s*Std\.?(?:\s*(\d+)\s*Min)?")  # "17 Std." (glatt) ODER "14 Std. 45 Min."
 _PRICE = re.compile(r"(\d[\d.]{2,5})\s?€")
 _STOPS = re.compile(r"(\d+)\s*Stopp")  # "1 Stopp" / "2 Stopps"; Nonstop = 0
@@ -488,7 +572,7 @@ def query_route(page, orig, dest, dep, ret):
         for i, l in enumerate(zeilen):
             if re.match(r"^\d+\s*Std", l):
                 if i > 0 and not any(ch.isdigit() for ch in zeilen[i - 1]):
-                    air = zeilen[i - 1][:60]
+                    air = _airline(zeilen[i - 1])
                 break
         sm = _STOPS.search(txt)
         umstiege = int(sm.group(1)) if sm else (0 if "Nonstop" in txt else None)
@@ -542,7 +626,7 @@ def query_leg(page, orig, dest, dep):
         for i, l in enumerate(zeilen):
             if re.match(r"^\d+\s*Std", l):
                 if i > 0 and not any(ch.isdigit() for ch in zeilen[i - 1]):
-                    air = zeilen[i - 1][:60]
+                    air = _airline(zeilen[i - 1])
                 break
         sm = _STOPS.search(txt)
         umstiege = int(sm.group(1)) if sm else (0 if "Nonstop" in txt else None)
@@ -674,13 +758,68 @@ def exportiere(veroeffentlichen=True):
     return daten
 
 
+def pruefe_kombi(page, orig, dest, dep, ret, maxdauer_min):
+    """Detailsuche fuer eine Variante (Hin- und Rueckrichtung je eine Suche).
+    -> (angebot|None, blockiert: bool). None ohne Blockade = keine Verbindung im Dauer-Limit."""
+    angebote = query_route(page, orig, dest, dep, ret)
+    if angebote is None:
+        return None, True
+    # Rueck-Richtung als eigene Suche (dest->orig am Rueckdatum): liefert zuverlaessig die
+    # Rueckflug-Dauern, ohne fragiles Klicken.
+    rueck = query_route(page, dest, orig, ret, dep)
+    if rueck is None:
+        return None, True
+    rueck_valid = [(r["dauer_hin_min"], r["umstiege"]) for r in rueck if r["dauer_hin_min"] <= maxdauer_min]
+    hin_valid = [a for a in angebote if a["dauer_hin_min"] <= maxdauer_min]
+    if not rueck_valid or not hin_valid:
+        return None, False
+    best_rueck, umstiege_rueck = min(rueck_valid, key=lambda x: x[0])
+    a = min(hin_valid, key=lambda x: x["preis"])
+    return {"orig": orig, "dest": dest, "dep": dep, "ret": ret, "preis": a["preis"],
+            "dauer_hin_min": a["dauer_hin_min"], "dauer_rueck_min": best_rueck,
+            "umstiege_hin": a["umstiege"], "umstiege_rueck": umstiege_rueck, "airline": a["airline"],
+            "reisetage": (dt.date.fromisoformat(ret) - dt.date.fromisoformat(dep)).days,
+            "url": search_url(orig, dest, dep, ret)}, False
+
+
+def _kandidaten(zellen, n_top):
+    """Welche Raster-Varianten im Detail pruefen: die guenstigste je Route plus die
+    insgesamt guenstigsten - als Liste nach Preis, mit Reserve fuer zu lange Fluege."""
+    sortiert = sorted(zellen, key=lambda z: z[4])
+    gewaehlt, routen = [], set()
+    for z in sortiert:
+        if (z[0], z[1]) not in routen:
+            routen.add((z[0], z[1]))
+            gewaehlt.append(z)
+    for z in sortiert:
+        if len(gewaehlt) >= len(routen) + n_top * 2:
+            break
+        if z not in gewaehlt:
+            gewaehlt.append(z)
+    return sorted(gewaehlt, key=lambda z: z[4])
+
+
+def _sperre():
+    """Nur ein Abfrage-Lauf gleichzeitig (Task, Desktop-App, Hand-Start). Die Sperre
+    gehoert dem Prozess und faellt mit ihm weg - auch bei Absturz."""
+    import msvcrt
+    f = open(BASE / "lauf.lock", "a+")
+    try:
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sichtbar", action="store_true", help="Browser sichtbar (Debug)")
     ap.add_argument("--reise", "--konstellation", dest="reise", help="nur diese Reise")
-    ap.add_argument("--limit", type=int, default=0, help="max. Routen-Abfragen gesamt")
+    ap.add_argument("--alle", action="store_true", help="alle aktiven Reisen nacheinander, ohne Zeitbudget")
+    ap.add_argument("--limit", type=int, default=0, help="max. Abfragen gesamt (Test)")
     ap.add_argument("--schritt-tage", type=int, default=None,
-                    help="Abstand der Datums-Proben (Standard: Einstellung in der Desktop-App)")
+                    help="Abstand der Startdaten bei Hopping-Reisen (Standard: Einstellung)")
     ap.add_argument("--nur-export", action="store_true",
                     help="nichts abfragen, nur Excel/HTML/statische Seite aus der Datenbank erzeugen")
     ap.add_argument("--keine-veroeffentlichung", action="store_true", help="nicht nach GitHub Pages hochladen")
@@ -689,276 +828,194 @@ def main():
         exportiere(veroeffentlichen=not args.keine_veroeffentlichung)
         return
 
-    try:
-        cfg = lade_aktuelle_config()
-        if args.schritt_tage is None:
-            args.schritt_tage = cfg.get("schritt_tage", 4)
-    except PermissionError:
-        # Config dauerhaft gesperrt (z. B. in Excel geoeffnet): sauber protokollieren
-        # statt abstuerzen; der naechste stuendliche Lauf versucht es erneut.
-        zeitstempel = dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-        append_log(BASE / "lauf.log",
-                   f"{zeitstempel} | - | Status: CONFIG_GESPERRT | {CONFIG.name} ist gesperrt "
-                   f"(in Excel geoeffnet?) - Lauf uebersprungen.")
+    zeit = lambda: dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")  # noqa: E731
+    cfg = lade_aktuelle_config()
+    einst = db.einstellungen()
+    if args.schritt_tage is None:
+        args.schritt_tage = cfg.get("schritt_tage", 4)
+    log_path = BASE / cfg["ausgaben"].get("log_datei", "lauf.log")
+    sperre = _sperre()
+    if sperre is None:
+        print("Es laeuft bereits eine Abfrage - abgebrochen.")
         return
     abflug = cfg["abflug"]
-    # Laufzeit-Begrenzung je Reise: bricht kontrolliert ab, BEVOR die Windows-Aufgabe
-    # den Lauf hart killt - Teilergebnis und Resume-Offset werden noch gesichert.
-    soft_deadline_s = cfg.get("max_laufzeit_min", SOFT_DEADLINE_STANDARD_MIN) * 60
-    schwelle_default = None
-    log_path = BASE / cfg["ausgaben"].get("log_datei", "lauf.log")
+    budget_s = cfg.get("max_laufzeit_min", SOFT_DEADLINE_STANDARD_MIN) * 60
     bereinige_marker(log_path)  # verwaiste LAEUFT-Zeilen abgewuergter Laeufe entfernen
     db.bereinige_laeufe()       # dito in der Datenbank
-    rolliere_log(log_path)      # Log rollierend halten (gleicher Zeitraum wie die Historie)
-    alle_konst = [k for k in cfg["konstellationen"] if k.get("aktiv")]
+    rolliere_log(log_path)
+    nach_name = {k["name"]: k for k in cfg["konstellationen"]}
 
     if args.reise:
-        konst = [k for k in alle_konst if k["name"] == args.reise]
-        state_path = heute = naechster = None
+        konst = [k for k in cfg["konstellationen"] if k["name"] == args.reise]
     else:
-        state_path = BASE / "state.json"
-        heute = dt.date.today().isoformat()
-        if state_path.exists():
-            state = json.loads(state_path.read_text(encoding="utf-8-sig"))
-        else:
-            state = {"datum": "", "letzter_index": -1, "fehlversuche": {}}
+        ws = db.warteschlange(einst)
+        konst = [nach_name[w["name"]] for w in ws if (w["faellig"] or args.alle) and w["name"] in nach_name]
+        if not konst:
+            tag_trenner_falls_noetig(log_path)
+            append_log(log_path, f"{zeit()} | - | Status: NICHTS_ZU_TUN | "
+                       f"Keine Reise faellig (Mindestabstand {einst.get('min_abstand_h', 3)} h).")
+            print("Keine Reise faellig.")
+            return
 
-        gleicher_tag = state.get("datum") == heute
-        fehlversuche = state.get("fehlversuche", {}) if gleicher_tag else {}
-        resume = state.get("resume", {}) if gleicher_tag else {}
+    state_path = BASE / "state.json"  # nur noch: Fortsetzungs-Offsets von Hopping-Reisen
+    try:
+        resume = json.loads(state_path.read_text(encoding="utf-8-sig")).get("resume", {})
+    except (OSError, ValueError):
+        resume = {}
 
-        if gleicher_tag and 0 <= state["letzter_index"] < len(alle_konst):
-            name_letzter = alle_konst[state["letzter_index"]]["name"]
-            if resume.get(name_letzter, 0) > 0:
-                # letzter Lauf nur teilweise geschafft (Soft-Zeitlimit) -> hier weitermachen
-                naechster = state["letzter_index"]
-            elif 0 < fehlversuche.get(name_letzter, 0) < 2:
-                # letzter Lauf fehlgeschlagen, aber noch ein Versuch übrig -> wiederholen
-                naechster = state["letzter_index"]
-            else:
-                # vorwärts, überspringe ausgeschlossene (2 Fehlversuche)
-                naechster = state["letzter_index"] + 1
-                while naechster < len(alle_konst) and fehlversuche.get(alle_konst[naechster]["name"], 0) >= 2:
-                    naechster += 1
-                if naechster >= len(alle_konst):
-                    tag_trenner_falls_noetig(log_path)
-                    msg = f"{dt.datetime.now().strftime('%Y-%m-%dT%H:%M:%S')} | - | Status: NICHTS_ZU_TUN | Alle {len(alle_konst)} Reisen heute bereits abgearbeitet."
-                    append_log(log_path, msg)
-                    return
-        else:
-            naechster = 0
-
-        konst = [alle_konst[naechster]]
-
-    zeit = lambda: dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-    best_pro_konst = {}   # name -> {route: bestes angebot}
-    start_offsets = {}    # name -> Resume-Offset, mit dem dieser Lauf gestartet ist
+    t_lauf = time.time()
     gesamt_abfragen = 0
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=not args.sichtbar)
-        ctx = browser.new_context(user_agent=UA, locale="de-DE",
-                                  timezone_id="Europe/Berlin",
+        ctx = browser.new_context(user_agent=UA, locale="de-DE", timezone_id="Europe/Berlin",
                                   viewport={"width": 1366, "height": 900})
         page = ctx.new_page()
 
-        for k in konst:
+        for nr, k in enumerate(konst):
+            if args.limit and gesamt_abfragen >= args.limit:
+                break
+            if not (args.reise or args.alle):
+                # Zeitbudget gilt fuer den ganzen Lauf: neue Reise nur, wenn noch genug Zeit bleibt.
+                if nr > 0 and time.time() - t_lauf > budget_s - 6 * 60:
+                    break
+                deadline = t_lauf + budget_s
+            else:
+                deadline = time.time() + budget_s
             name = k["name"]
             ziele = k["ziele"]
-            personen = k.get("personen", 1)
             schwelle = k.get("schwelle_eur")
             maxdauer_min = k.get("max_flugdauer_h_pro_richtung", 99) * 60
 
-            # Provisorische 'LAEUFT'-Zeile: macht einen gerade laufenden (oder haengenden)
-            # Lauf sofort im Log sichtbar. Wird am Ende durch die finale Zeile ersetzt.
             tag_trenner_falls_noetig(log_path)
-            marker_pos = schreibe_lauf_marker(
-                log_path, f"{zeit()} | {name} | Status: LAEUFT | Abfrage laeuft gerade ...")
-
+            marker_pos = schreibe_lauf_marker(log_path, f"{zeit()} | {name} | Status: LAEUFT | Abfrage laeuft gerade ...")
             lauf_id = db.lauf_beginnen(k.get("id"), name, "manuell" if args.reise else "task")
-            funde = []  # je abgefragter Kombination das beste gueltige Angebot -> Datenbank
+            print(f"[{zeit()[11:]}] {name}", flush=True)
+            funde, zellen = [], []
             t0 = time.time()
-            routen_gezaehlt = 0
-            gueltige = 0
-            blockiert = 0
+            abfragen = gueltige = blockiert = 0
             abgebrochen = False
-            best_pro_konst[name] = {}
-            status = "OK"
-            hinweis = ""
+            status, hinweis = "OK", ""
 
-            # Flache, deterministische Liste aller Abfragen.
-            # return: (Abflug x Ziel x Datumsprobe); hopping: (Startdatum x Abflug).
-            # Resume: bei nicht --reise ab gespeichertem Offset weitermachen.
-            # Fehlerhafte oder abgelaufene Zeitraum-Angaben duerfen NICHT den ganzen Lauf
-            # abbrechen: betroffene Reise wird sauber protokolliert und uebersprungen.
-            def ueberspringen(zeile):
-                # Reise nicht abfragbar: protokollieren und im State abhaken, damit der
-                # naechste Lauf zur naechsten Reise weitergeht statt hier haengen zu bleiben.
-                ersetze_lauf_marker(log_path, marker_pos, f"{zeit()} | {name} | {zeile}")
-                st, _, txt = zeile.partition(" | ")
-                db.lauf_beenden(lauf_id, st.replace("Status: ", ""), hinweis=txt)
-                if not args.reise and heute is not None:
-                    resume.pop(name, None)
-                    state_path.write_text(json.dumps({
-                        "datum": heute, "letzter_index": naechster,
-                        "fehlversuche": fehlversuche, "resume": resume
-                    }), encoding="utf-8")
+            def ueberspringen(st, txt):
+                ersetze_lauf_marker(log_path, marker_pos, f"{zeit()} | {name} | Status: {st} | {txt}")
+                db.lauf_beenden(lauf_id, st, hinweis=txt)
 
             try:
-                _, fenster_ende = parse_zeitraum(k["zeitraum"])
+                von, bis = parse_zeitraum(k["zeitraum"])
             except ValueError as e:
-                ueberspringen(f"Status: KONFIG_FEHLER | {e}")
+                ueberspringen("KONFIG_FEHLER", str(e))
                 continue
-            if fenster_ende < dt.date.today():
-                ueberspringen(f"Status: ZEITRAUM_VERGANGEN | Reisefenster "
-                    f"{k['zeitraum']} liegt in der Vergangenheit - Zeitraum in der Config anpassen.")
+            if bis < dt.date.today():
+                ueberspringen("ZEITRAUM_VERGANGEN", f"Reisefenster {k['zeitraum']} liegt in der Vergangenheit.")
                 continue
-            if k["typ"] == "hopping":
-                combos = [(abf, probe) for probe in hopping_proben(k, args.schritt_tage)
-                          for abf in abflug]
-            else:
-                naechte = k.get("naechte", [7, 7])
-                proben = datums_proben(k["zeitraum"], naechte, args.schritt_tage)
-                combos = [(orig, dest, dep, ret)
-                          for orig in abflug for dest in ziele for dep, ret in proben]
-            if not combos:
-                if k["typ"] == "hopping":
-                    grund = "keine Startdaten im Reisefenster - Zeitraum/Naechte pruefen"
-                else:
-                    grund = (f"Naechte {k.get('naechte')} passen nicht in das Reisefenster "
-                             f"{k['zeitraum']} - Zeitraum verlaengern oder Naechte verringern")
-                ueberspringen(f"Status: KONFIG_FEHLER | {grund}")
-                continue
-            start = resume.get(name, 0) if (heute is not None) else 0
-            if start >= len(combos):
-                start = 0  # Sicherheitsnetz (z. B. Config verkleinert)
-            start_offsets[name] = start
-            verarbeitet = 0
 
-            leg_cache = {}  # Hopping: (von, nach, datum) -> Angebote; Ketten teilen sich Etappen-Abfragen
             try:
-                for combo in combos[start:]:
-                    if time.time() - t0 > soft_deadline_s:
-                        abgebrochen = True
-                        break
-                    if args.limit and gesamt_abfragen >= args.limit:
-                        break
-                    routen_gezaehlt += 1
-                    verarbeitet += 1
-                    if k["typ"] == "hopping":
-                        abf, probe = combo
-                        ketten, n_neu, n_blockiert = bepreise_kette(
-                            page, k, abf, probe, maxdauer_min, schwelle, leg_cache)
+                if k["typ"] == "hopping":
+                    combos = [(abf, probe) for probe in hopping_proben(k, args.schritt_tage) for abf in abflug]
+                    if not combos:
+                        ueberspringen("KONFIG_FEHLER", "keine Startdaten im Reisefenster - Zeitraum/Naechte pruefen")
+                        continue
+                    start = resume.get(name, 0) if resume.get(name, 0) < len(combos) else 0
+                    leg_cache = {}
+                    verarbeitet = 0
+                    for abf, probe in combos[start:]:
+                        if time.time() > deadline or (args.limit and gesamt_abfragen >= args.limit):
+                            abgebrochen = True
+                            break
+                        abfragen += 1
+                        verarbeitet += 1
+                        ketten, n_neu, n_blockiert = bepreise_kette(page, k, abf, probe, maxdauer_min, schwelle, leg_cache)
                         gesamt_abfragen += n_neu
                         blockiert += n_blockiert
                         for kv in ketten.values():
                             gueltige += 1
                             funde.append(kv)
-                            route = f"{abf}->{kv['dest']}"
-                            cur = best_pro_konst[name].get(route)
-                            if cur is None or kv["preis"] < cur["preis"]:
-                                best_pro_konst[name][route] = kv
+                    if abgebrochen and start + verarbeitet < len(combos):
+                        resume[name] = start + verarbeitet
+                    else:
+                        resume.pop(name, None)
+                else:
+                    nmin, nmax = k.get("naechte", [7, 7])
+                    var = {(d.isoformat(), r.isoformat()) for d, r in varianten(von, bis, nmin, nmax)}
+                    kacheln = raster_kacheln(von, bis, nmin, nmax)
+                    if not kacheln:
+                        ueberspringen("KONFIG_FEHLER", f"Naechte {nmin}-{nmax} passen nicht in das Reisefenster "
+                                      f"{k['zeitraum']} - Zeitraum verlaengern oder Naechte verringern")
                         continue
-                    orig, dest, dep, ret = combo
-                    gesamt_abfragen += 1
-                    route = f"{orig}->{dest}"
-                    angebote = query_route(page, orig, dest, dep, ret)
-                    if angebote is None:
-                        blockiert += 1
-                        continue
-                    # Rueck-Richtung als eigene Suche (dest->orig am Rueckdatum):
-                    # liefert zuverlaessig die Rueckflug-Dauern, ohne fragiles Klicken.
-                    rueck = query_route(page, dest, orig, ret, dep)
-                    if rueck is None:
-                        blockiert += 1
-                        continue
-                    rueck_valid = [(r["dauer_hin_min"], r["umstiege"]) for r in rueck
-                                   if r["dauer_hin_min"] <= maxdauer_min]
-                    if not rueck_valid:
-                        continue  # keine gueltige Rueckrichtung -> Route/Datum ungueltig
-                    best_rueck_item = min(rueck_valid, key=lambda x: x[0])
-                    best_rueck, umstiege_rueck = best_rueck_item
-                    naechte_real = (dt.date.fromisoformat(ret) - dt.date.fromisoformat(dep)).days
-                    combo_best = None
-                    for a in angebote:
-                        if a["dauer_hin_min"] > maxdauer_min:
-                            continue  # Dauer-Filter (Hinflug): ungueltig
-                        unter = (schwelle is not None and a["preis"] < schwelle)
-                        gueltige += 1
-                        if combo_best is None or a["preis"] < combo_best["preis"]:
-                            combo_best = a
-                        # bestes je Route merken
-                        cur = best_pro_konst[name].get(route)
-                        if cur is None or a["preis"] < cur["preis"]:
-                            best_pro_konst[name][route] = {
-                                "orig": orig, "dest": dest, "preis": a["preis"],
-                                "dauer_hin_min": a["dauer_hin_min"],
-                                "dauer_rueck_min": best_rueck, "airline": a["airline"],
-                                "umstiege_hin": a["umstiege"], "umstiege_rueck": umstiege_rueck,
-                                "reisetage": naechte_real,
-                                "dep": dep, "ret": ret, "unter": unter}
-                    if combo_best:
-                        funde.append({"orig": orig, "dest": dest, "dep": dep, "ret": ret,
-                                      "preis": combo_best["preis"], "dauer_hin_min": combo_best["dauer_hin_min"],
-                                      "dauer_rueck_min": best_rueck, "umstiege_hin": combo_best["umstiege"],
-                                      "umstiege_rueck": umstiege_rueck, "airline": combo_best["airline"],
-                                      "url": search_url(orig, dest, dep, ret)})
+                    n_top = einst.get("pruefen_top", 6)
+                    reserve = n_top * 25  # Sekunden fuer die Detailpruefung freihalten
+                    # 1) Datumsraster: je Route und Kachel eine Abfrage, liefert bis zu 49 Varianten
+                    # Fehlgeschlagene Raster (Google-Aussetzer) am Ende einmal wiederholen.
+                    aufgaben = [(o, d, c) for o in abflug for d in ziele for c in kacheln]
+                    for runde in range(2):
+                        fehlgeschlagen = []
+                        for orig, dest, (dc, rc) in aufgaben:
+                            if time.time() > deadline - reserve or (args.limit and gesamt_abfragen >= args.limit):
+                                abgebrochen = True
+                                break
+                            if runde == 0:
+                                abfragen += 1
+                            gesamt_abfragen += 1
+                            z = query_raster(page, orig, dest, dc.isoformat(), rc.isoformat())
+                            if z is None:
+                                fehlgeschlagen.append((orig, dest, (dc, rc)))
+                                continue
+                            zellen.extend((orig, dest, d, r, pr) for d, r, pr in z if (d, r) in var)
+                        if abgebrochen or not fehlgeschlagen:
+                            break
+                        aufgaben = fehlgeschlagen
+                        page.wait_for_timeout(5000)
+                    blockiert += len(fehlgeschlagen) if not abgebrochen else 0
+                    # Doppelte (ueberlappende Kacheln): guenstigsten behalten
+                    eindeutig = {}
+                    for z in zellen:
+                        if z[:4] not in eindeutig or z[4] < eindeutig[z[:4]][4]:
+                            eindeutig[z[:4]] = z
+                    zellen = list(eindeutig.values())
+                    gueltige = len(zellen)
+                    db.speichere_raster(lauf_id, k.get("id"), zellen)
+                    # 2) Detailpruefung der guenstigsten Varianten (Dauer-Limit, Airline, Umstiege)
+                    erfolge = 0
+                    for orig, dest, dep, ret, _ in _kandidaten(zellen, n_top):
+                        if erfolge >= n_top + len({(z[0], z[1]) for z in zellen}) or time.time() > deadline:
+                            break
+                        gesamt_abfragen += 2
+                        angebot, blk = pruefe_kombi(page, orig, dest, dep, ret, maxdauer_min)
+                        if blk:
+                            blockiert += 1
+                        if angebot:
+                            erfolge += 1
+                            funde.append(angebot)
+                    hinweis = f"{len(var)} Varianten, {gueltige} mit Preis, {len(funde)} geprueft"
             except Exception as e:
                 status = "FEHLER"
-                # nur erste Zeile, ohne mehrzeiligen Playwright-Call-Log
                 hinweis = str(e).splitlines()[0][:120] if str(e) else ""
 
             dauer_s = int(time.time() - t0)
-            bestp = min((v["preis"] for v in best_pro_konst[name].values()), default=None)
-            bestr = None
-            if bestp is not None:
-                bestr = next(r for r, v in best_pro_konst[name].items() if v["preis"] == bestp)
+            bestf = min(funde, key=lambda a: a["preis"], default=None)
             if status != "FEHLER":
-                if blockiert and gueltige == 0:
-                    status = "BLOCKIERT"
-                    hinweis = f"{blockiert} Abfragen ohne Ergebnis (evtl. Captcha)"
+                if gueltige == 0 and blockiert:
+                    status, hinweis = "BLOCKIERT", f"{blockiert} Abfragen ohne Ergebnis (evtl. Captcha)"
                 elif gueltige == 0:
                     status = "KEINE_TREFFER"
-                elif blockiert:
-                    status = "OK"
-                    hinweis = f"{blockiert} von {routen_gezaehlt} Abfragen ohne Ergebnis"
-            neuer_offset = start + verarbeitet
-            fertig = neuer_offset >= len(combos)
-            if abgebrochen and status != "FEHLER" and verarbeitet > 0 and not fertig:
-                # Soft-Deadline gegriffen: Teilergebnis gesichert, der Rest wird im
-                # naechsten Lauf ab 'neuer_offset' fortgesetzt (echtes Resume).
-                status = "TEILWEISE"
-                hinweis = (f"Soft-Zeitlimit {soft_deadline_s // 60} Min erreicht - "
-                           f"Abfrage {neuer_offset}/{len(combos)} erreicht, Rest wird fortgesetzt")
+                elif abgebrochen:
+                    status = "TEILWEISE"
+                    hinweis = f"Zeitlimit erreicht - {hinweis}"
+                if blockiert and status != "BLOCKIERT":
+                    hinweis += f" | {blockiert} Abfragen ohne Ergebnis"
             db.speichere_angebote(lauf_id, k.get("id"), funde)
-            db.lauf_beenden(lauf_id, status if routen_gezaehlt else "UEBERSPRUNGEN", routen_gezaehlt,
-                            gueltige, blockiert, bestp, hinweis)
-            # Nur loggen, wenn die Reise tatsaechlich abgefragt wurde.
-            # Nicht behandelte (z. B. wegen --limit uebersprungene) erzeugen KEINE Zeile.
-            # Die zu Beginn geschriebene 'LAEUFT'-Markerzeile wird hier ersetzt (bzw. entfernt).
-            if routen_gezaehlt > 0:
+            db.lauf_beenden(lauf_id, status if abfragen else "UEBERSPRUNGEN", abfragen, gueltige, blockiert,
+                            bestf["preis"] if bestf else None, hinweis)
+            if abfragen:
                 ersetze_lauf_marker(log_path, marker_pos,
-                    f"{zeit()} | {name} | Status: {status} | Routen: {routen_gezaehlt} | "
-                    f"gueltige Treffer: {gueltige} | guenstigster: "
-                    f"{str(bestp)+' EUR ('+bestr+')' if bestp else '-'} | Dauer: {dauer_s}s | {hinweis}")
-                if not args.reise and heute is not None:
-                    if status == "TEILWEISE":
-                        # Fortschritt, kein Fehler: Offset merken, Reise NICHT abhaken,
-                        # Fehlerzaehler unveraendert lassen -> naechster Lauf macht hier weiter.
-                        resume[name] = neuer_offset
-                    else:
-                        resume.pop(name, None)  # Voll-Durchlauf abgeschlossen
-                        if status != "OK":
-                            fehlversuche[name] = fehlversuche.get(name, 0) + 1
-                        else:
-                            fehlversuche.pop(name, None)  # Erfolg loescht den Fehlerzaehler
-                    state_path.write_text(json.dumps({
-                        "datum": heute, "letzter_index": naechster,
-                        "fehlversuche": fehlversuche, "resume": resume
-                    }), encoding="utf-8")
+                    f"{zeit()} | {name} | Status: {status} | Routen: {abfragen} | gueltige Treffer: {gueltige} | "
+                    f"guenstigster: {str(bestf['preis']) + ' EUR (' + bestf['orig'] + '->' + bestf['dest'] + ')' if bestf else '-'}"
+                    f" | Dauer: {dauer_s}s | {hinweis}")
             else:
-                # Reise wurde gar nicht abgefragt -> Markerzeile wieder entfernen.
                 ersetze_lauf_marker(log_path, marker_pos, None)
+            print(f"  {status}: {hinweis}", flush=True)
+            state_path.write_text(json.dumps({"resume": resume}), encoding="utf-8")
 
         browser.close()
 

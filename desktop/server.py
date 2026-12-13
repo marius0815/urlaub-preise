@@ -74,31 +74,45 @@ def _fp_reise(r, e):
     return k
 
 
+SEK_JE_RASTER = 16   # Datumsraster: Seite laden + Kalender oeffnen
+SEK_JE_PRUEFUNG = 18  # Detailpruefung: Hin- und Rueckrichtung
+
+
 def proben(r, e=None):
-    """Was ein Lauf fuer diese Reise abfragt: Datumspaare, Anzahl Suchen, geschaetzte Dauer."""
+    """Was ein Lauf fuer diese Reise abfragt: Varianten, Raster-Abfragen, Pruefungen, Dauer."""
     e = e or db.einstellungen()
     try:
         k = _fp_reise(r, e)
+        von, bis = dt.date.fromisoformat(r["von"]), dt.date.fromisoformat(r["bis"])
     except (KeyError, ValueError, TypeError):
         return {"fehler": "Reisefenster und Nächte angeben.", "paare": [], "suchen": 0}
-    von, bis = dt.date.fromisoformat(r["von"]), dt.date.fromisoformat(r["bis"])
-    info = {"fenster_naechte": (bis - von).days, "vergangen": bis < dt.date.today(),
-            "schritt_tage": e["schritt_tage"], "abflug": e["abflug"]}
+    info = {"fenster_naechte": (bis - von).days, "vergangen": bis < dt.date.today(), "abflug": e["abflug"],
+            "schritt_tage": e["schritt_tage"]}
     if k["typ"] == "hopping":
         starts = fp.hopping_proben(k, e["schritt_tage"])
         paare = [[d.isoformat(), None] for d in starts]
         kombis = len(starts) * len(e["abflug"])
-        suchen = kombis * (len(k["ziele"]) + 1)  # grob: je Etappe eine Suche (Cache spart einiges)
-        hinweis = "Hopping: je Startdatum und Abflughafen wird jede Etappe einzeln gesucht (Schätzung)."
+        suchen = kombis * (len(k["ziele"]) + 1)
+        dauer = suchen * 8.5
+        info.update(varianten=len(paare), kacheln=0, pruefungen=0,
+                    hinweis="Hopping: je Startdatum und Abflughafen wird jede Etappe einzeln gesucht (Schätzung).")
     else:
-        paare = fp.datums_proben(k["zeitraum"], k["naechte"], e["schritt_tage"])
-        kombis = len(paare) * len(e["abflug"]) * len(k["ziele"])
-        suchen = kombis * 2
-        hinweis = "Je Kombination zwei Google-Suchen (Hin- und Rückrichtung)."
-    dauer = suchen * SEK_JE_SUCHE
+        nmin, nmax = k["naechte"]
+        var = fp.varianten(von, bis, nmin, nmax)
+        kacheln = fp.raster_kacheln(von, bis, nmin, nmax)
+        routen = len(e["abflug"]) * len(k["ziele"])
+        kombis = len(var) * routen
+        raster = len(kacheln) * routen
+        pruef = min(kombis, routen + e.get("pruefen_top", 6)) if kombis else 0
+        suchen = raster + 2 * pruef
+        dauer = raster * SEK_JE_RASTER + pruef * SEK_JE_PRUEFUNG
+        paare = [[d.isoformat(), r_.isoformat()] for d, r_ in var]
+        info.update(varianten=len(var), kacheln=len(kacheln), raster=raster, pruefungen=pruef,
+                    hinweis=f"Jeder Abflugtag mit {nmin}–{nmax} Nächten wird geprüft: {len(kacheln)} Datumsraster je Route "
+                            f"(je bis zu 7×7 Tage) liefern die Preise aller Varianten, die günstigsten werden danach "
+                            f"im Detail geprüft (Flugdauer, Umstiege, Airline).")
     return {**info, "paare": paare, "kombinationen": kombis, "suchen": suchen, "dauer_s": round(dauer),
-            "laeufe_noetig": max(1, math.ceil(dauer / (e["max_laufzeit_min"] * 60))) if suchen else 0,
-            "hinweis": hinweis}
+            "laeufe_noetig": max(1, math.ceil(dauer / (e["max_laufzeit_min"] * 60))) if suchen else 0}
 
 
 def _alter_h(iso):
@@ -130,6 +144,7 @@ def reisen_liste():
                     "abgefragt": max((a["abgefragt"] for a in routen), default=None),
                     "alter_h": _alter_h(max((a["abgefragt"] for a in routen), default=None)),
                     "routen": len(routen), "fenster": fenster, "suchen": pr.get("suchen", 0),
+                    "dauer_s": pr.get("dauer_s", 0), "varianten": pr.get("kombinationen", 0),
                     "konfig_fehler": r["aktiv"] and pr.get("suchen", 0) == 0,
                     "letzter_lauf": letzte.get(r["id"])})
     return aus
@@ -182,7 +197,7 @@ def uebersicht():
             "unter": sum(1 for r in aktiv if r["unter"]),
             "veraltet": sum(1 for r in mit if (r["alter_h"] or 0) > 36),
             "konfig_fehler": [r["name"] for r in aktiv if r["konfig_fehler"]],
-            "laeufe": db.laeufe(12), "task": task_status(), "state": _json_datei("state.json", {})}
+            "laeufe": db.laeufe(12), "task": task_status(), "warteschlange": db.warteschlange()}
 
 
 _LOG = re.compile(r"^(\S+) \| (.*?) \| Status: (\S+)(?: \| (.*))?$")
@@ -281,13 +296,13 @@ def lauf_starten(art, reise=None, sichtbar=False):
                 raise Fehler(400, "Keine Reise gewählt.")
             cmd = [sys.executable, "-u", "flugpreise.py", "--reise", reise]
             text = f"Reise „{reise}“"
-        elif art == "rotation":
-            cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PROJEKT / "nachtlauf.ps1")]
-            text = "ganze Tagesrotation"
+        elif art == "alle":
+            cmd = [sys.executable, "-u", "flugpreise.py", "--alle"]
+            text = "alle aktiven Reisen"
         else:
             cmd = [sys.executable, "-u", "flugpreise.py"]
-            text = "nächste Reise der Rotation"
-        if sichtbar and art != "rotation":
+            text = "fällige Reisen"
+        if sichtbar:
             cmd.append("--sichtbar")
         aus = LAUF_AUSGABE.open("w", encoding="utf-8")
         aus.write(f"[{dt.datetime.now():%H:%M:%S}] Start: {text}\n")
@@ -333,7 +348,7 @@ def system_info():
     repo = fp.PFADE.get("github_pages_repo")
     return {"projekt": str(PROJEKT), "datenbank": str(db.DB_PFAD), "zielordner": str(fp.ZIEL),
             "pages_repo": repo, "pages_url": ("https://%s.github.io/%s/" % tuple(repo.split("/"))) if repo else None,
-            "statistik": db.statistik(), "sicherungen": db.sicherungen(), "state": _json_datei("state.json", {}),
+            "statistik": db.statistik(), "sicherungen": db.sicherungen(),
             "export_stand": _datei_zeit(fp.ZIEL / "daten.json")}
 
 
@@ -433,7 +448,7 @@ class Handler(BaseHTTPRequestHandler):
             if teile[2:] == ["duplizieren"] and m == "POST":
                 return duplizieren(rid)
             if teile[2:] == ["matrix"] and m == "GET":
-                return db.preis_matrix(rid)
+                return [{**x, "url": fp.search_url(x["orig"], x["dest"], x["dep"], x["ret"])} for x in db.preis_matrix(rid)]
         if pfad == "proben" and m == "POST":
             b = self._body()
             return proben(b["reise"])
@@ -458,7 +473,7 @@ class Handler(BaseHTTPRequestHandler):
                 return db.speichere_einstellungen(self._body())
         # Task, Laeufe, Export
         if pfad == "status" and m == "GET":
-            return {"task": task_status(), "lauf": lauf_status(), "state": _json_datei("state.json", {}),
+            return {"task": task_status(), "lauf": lauf_status(), "warteschlange": db.warteschlange(),
                     "jetzt": dt.datetime.now().isoformat(timespec="seconds")}
         if pfad == "lauf":
             if m == "GET":

@@ -18,13 +18,15 @@ from pathlib import Path
 
 # URLAUB_DB: anderer Pfad, z. B. fuer Tests mit einer Kopie
 DB_PFAD = Path(os.environ.get("URLAUB_DB") or Path(__file__).resolve().parent / "urlaub.db")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 STANDARD_EINSTELLUNGEN = {
     "abflug": ["FRA"],
     "n_best": 20,
     "max_laufzeit_min": 24,
-    "schritt_tage": 4,
+    "schritt_tage": 4,          # nur noch fuer Hopping-Reisen
+    "min_abstand_h": 3,         # eine Reise fruehestens nach so vielen Stunden erneut abfragen
+    "pruefen_top": 6,           # so viele guenstigste Raster-Varianten je Lauf im Detail pruefen
     "hopping_min_aufenthalt_h": 48,
     "frequenz_minuten": 60,
     "verpasste_nachholen": True,
@@ -87,6 +89,18 @@ CREATE TABLE IF NOT EXISTS angebote (
     url             TEXT NOT NULL DEFAULT '',
     etappen         TEXT                  -- JSON (nur Hopping)
 );
+CREATE TABLE IF NOT EXISTS raster (
+    id        INTEGER PRIMARY KEY,
+    lauf_id   INTEGER REFERENCES laeufe(id) ON DELETE CASCADE,
+    reise_id  INTEGER REFERENCES reisen(id) ON DELETE CASCADE,
+    abgefragt TEXT NOT NULL,
+    orig      TEXT NOT NULL,
+    dest      TEXT NOT NULL,
+    dep       TEXT NOT NULL,
+    ret       TEXT NOT NULL,
+    preis     INTEGER NOT NULL           -- guenstigster Preis laut Google-Datumsraster (ohne Dauer-Filter)
+);
+CREATE INDEX IF NOT EXISTS ix_raster_kombi ON raster (reise_id, orig, dest, dep, ret, abgefragt);
 CREATE INDEX IF NOT EXISTS ix_angebote_kombi ON angebote (reise_id, orig, dest, dep, ret, abgefragt);
 CREATE INDEX IF NOT EXISTS ix_angebote_zeit ON angebote (abgefragt);
 CREATE INDEX IF NOT EXISTS ix_laeufe_start ON laeufe (start);
@@ -139,7 +153,8 @@ def pruefe_einstellungen(e):
             raise Ungueltig(f"„{a}“ ist kein Flughafen-Code (3 Buchstaben).")
     aus = {"abflug": abflug}
     for k, lo, hi in (("n_best", 1, 500), ("max_laufzeit_min", 5, 180), ("schritt_tage", 1, 14),
-                      ("hopping_min_aufenthalt_h", 1, 720), ("frequenz_minuten", 5, 1440)):
+                      ("hopping_min_aufenthalt_h", 1, 720), ("frequenz_minuten", 5, 1440),
+                      ("min_abstand_h", 0, 48), ("pruefen_top", 1, 30)):
         if k in e:
             try:
                 v = int(e[k])
@@ -428,12 +443,29 @@ def speichere_angebote(lauf_id, reise_id, angebote):
                          for a in angebote])
 
 
+def speichere_raster(lauf_id, reise_id, zellen):
+    """zellen: [(orig, dest, dep, ret, preis)] aus dem Google-Datumsraster."""
+    t = jetzt()
+    with closing(verbinde()) as con, con:
+        con.executemany("INSERT INTO raster (lauf_id, reise_id, abgefragt, orig, dest, dep, ret, preis) VALUES (?,?,?,?,?,?,?,?)",
+                        [(lauf_id, reise_id, t, *z) for z in zellen])
+
+
+def _juengstes_raster(con, reise_id, von, bis):
+    return {(z["orig"], z["dest"], z["dep"], z["ret"]): dict(z) for z in con.execute("""
+        SELECT * FROM (SELECT r.*, ROW_NUMBER() OVER (PARTITION BY orig, dest, dep, ret ORDER BY abgefragt DESC, id DESC) rn
+                       FROM raster r WHERE reise_id = ? AND dep >= ? AND ret <= ?) WHERE rn = 1""",
+        (reise_id, von, bis))}
+
+
 def _angebot(r, schwelle=None):
     d = dict(r)
     d.pop("rn", None)
     d["etappen"] = json.loads(d["etappen"]) if d.get("etappen") else None
     d["reisetage"] = (dt.date.fromisoformat(d["ret"]) - dt.date.fromisoformat(d["dep"])).days
     d["unter"] = schwelle is not None and d["preis"] < schwelle
+    d["alter_h"] = round((dt.datetime.now() - dt.datetime.fromisoformat(d["abgefragt"])).total_seconds() / 3600, 1)
+    d["veraltet"] = d["alter_h"] > 36
     return d
 
 
@@ -447,9 +479,13 @@ def aktuelle_angebote(r):
               SELECT a.*, ROW_NUMBER() OVER (PARTITION BY orig, dest, dep, ret ORDER BY abgefragt DESC, id DESC) AS rn
               FROM angebote a WHERE reise_id = ?)
             WHERE rn = 1 AND dep >= ? AND dep >= ? AND ret <= ?""", (r["id"], r["von"], heute, r["bis"])).fetchall()
+        raster = _juengstes_raster(con, r["id"], r["von"], r["bis"])
     aus = []
     for z in zeilen:
         a = _angebot(z, r["schwelle_eur"])
+        neuer = raster.get((a["orig"], a["dest"], a["dep"], a["ret"]))
+        if neuer and neuer["abgefragt"] > a["abgefragt"] and neuer["preis"] > a["preis"] + 5:
+            continue  # spaeteres Datumsraster: so guenstig gibt es die Verbindung nicht mehr
         if r["typ"] == "return" and not r["naechte_min"] <= a["reisetage"] <= r["naechte_max"]:
             continue
         aus.append(a)
@@ -499,13 +535,73 @@ def tagesbestpreise(tage=None, reise_id=None):
 
 
 def preis_matrix(reise_id):
-    """Juengste Preise je (Route, Abflugdatum, Naechte) fuer die Kalender-Ansicht."""
+    """Alle Varianten (Route x Abflugtag x Naechte) der aktuellen Reise-Konfiguration:
+    juengster Rasterpreis, ergaenzt um das im Detail gepruefte Angebot (Dauer, Airline)."""
     r = reise(reise_id)
-    if not r:
+    if not r or r["typ"] != "return":
         return []
-    return [{"route": f"{a['orig']}->{a['dest']}", "dep": a["dep"], "ret": a["ret"],
-             "naechte": a["reisetage"], "preis": a["preis"], "abgefragt": a["abgefragt"], "url": a["url"]}
-            for a in aktuelle_angebote(r)]
+    heute = dt.date.today().isoformat()
+    with closing(verbinde()) as con:
+        raster = _juengstes_raster(con, r["id"], max(r["von"], heute), r["bis"])
+    detail = {(a["orig"], a["dest"], a["dep"], a["ret"]): a for a in aktuelle_angebote(r)}
+    aus = []
+    for key in set(raster) | set(detail):
+        orig, dest, dep, ret = key
+        n = (dt.date.fromisoformat(ret) - dt.date.fromisoformat(dep)).days
+        if not r["naechte_min"] <= n <= r["naechte_max"] or dep < max(r["von"], heute):
+            continue
+        z, a = raster.get(key), detail.get(key)
+        if a and (not z or a["abgefragt"] >= z["abgefragt"]):
+            preis, stand = a["preis"], a["abgefragt"]
+        else:
+            preis, stand = z["preis"], z["abgefragt"]
+        aus.append({"route": f"{orig}->{dest}", "orig": orig, "dest": dest, "dep": dep, "ret": ret, "naechte": n,
+                    "preis": preis, "abgefragt": stand, "geprueft": bool(a), "airline": a["airline"] if a else "",
+                    "dauer_hin_min": a["dauer_hin_min"] if a else None, "dauer_rueck_min": a["dauer_rueck_min"] if a else None,
+                    "umstiege_hin": a["umstiege_hin"] if a else None, "umstiege_rueck": a["umstiege_rueck"] if a else None,
+                    "unter": r["schwelle_eur"] is not None and preis < r["schwelle_eur"]})
+    return sorted(aus, key=lambda x: (x["preis"], x["dep"]))
+
+
+def warteschlange(e=None):
+    """Abfrage nach Bedarf: aktive Reisen nach Dringlichkeit. Dringlicher = Preise aelter,
+    Bestpreis nah an/unter der Schwelle, Abflug bald. Kurz nach einem Fehlschlag Pause."""
+    e = e or einstellungen()
+    jetzt_ = dt.datetime.now()
+    heute = dt.date.today().isoformat()
+    with closing(verbinde()) as con:
+        erfolg = {z[0]: z[1] for z in con.execute(
+            "SELECT reise_id, MAX(COALESCE(ende, start)) FROM laeufe WHERE status IN ('OK','TEILWEISE') GROUP BY reise_id")}
+    letzte = letzter_lauf_je_reise()
+    best = bestpreise()
+    aus = []
+    for r in reisen(nur_aktive=True):
+        if r["bis"] < heute:
+            continue
+        ok = erfolg.get(r["id"])
+        alter = (jetzt_ - dt.datetime.fromisoformat(ok)).total_seconds() / 3600 if ok else None
+        prio, gruende = (1000.0 if alter is None else alter), []
+        bp = min((a["preis"] for a in best.get(r["name"], {}).values()), default=None)
+        if r["schwelle_eur"] and bp is not None and bp <= r["schwelle_eur"] * 1.1:
+            prio *= 1.5
+            gruende.append("nah an/unter Schwelle")
+        bis_abflug = (dt.date.fromisoformat(max(r["von"], heute)) - dt.date.today()).days
+        if bis_abflug <= 45:
+            prio *= 1.3
+            gruende.append("Abflug bald")
+        faellig = alter is None or alter >= e.get("min_abstand_h", 3)
+        l = letzte.get(r["id"])
+        if l and l["status"] in ("BLOCKIERT", "FEHLER", "KEINE_TREFFER", "ABGEBROCHEN", "KONFIG_FEHLER") and l.get("ende") and \
+                (jetzt_ - dt.datetime.fromisoformat(l["ende"])).total_seconds() < 2 * 3600:
+            faellig = False
+            gruende.append("Pause nach Fehlschlag")
+        if alter is None:
+            gruende.insert(0, "noch nie abgefragt")
+        elif not faellig and "Pause nach Fehlschlag" not in gruende:
+            gruende.insert(0, f"frisch (Mindestabstand {e.get('min_abstand_h', 3)} h)")
+        aus.append({"id": r["id"], "name": r["name"], "alter_h": None if alter is None else round(alter, 1),
+                    "prio": round(prio, 1), "faellig": faellig, "gruende": gruende, "bestpreis": bp})
+    return sorted(aus, key=lambda x: (not x["faellig"], -x["prio"]))
 
 
 def laeufe(limit=200, reise_id=None, tage=None):
@@ -532,7 +628,7 @@ def statistik():
     with closing(verbinde()) as con:
         q = lambda sql: con.execute(sql).fetchone()[0]  # noqa: E731
         return {"reisen": q("SELECT COUNT(*) FROM reisen"), "aktiv": q("SELECT COUNT(*) FROM reisen WHERE aktiv=1"),
-                "angebote": q("SELECT COUNT(*) FROM angebote"), "laeufe": q("SELECT COUNT(*) FROM laeufe"),
+                "angebote": q("SELECT COUNT(*) FROM angebote"), "raster": q("SELECT COUNT(*) FROM raster"), "laeufe": q("SELECT COUNT(*) FROM laeufe"),
                 "erstes": q("SELECT MIN(abgefragt) FROM angebote"), "letztes": q("SELECT MAX(abgefragt) FROM angebote"),
                 "db_bytes": DB_PFAD.stat().st_size if DB_PFAD.exists() else 0}
 
@@ -552,6 +648,7 @@ def reset_preise():
     ziel = sichern("reset")
     with closing(verbinde()) as con, con:
         con.execute("DELETE FROM angebote")
+        con.execute("DELETE FROM raster")
         con.execute("DELETE FROM laeufe")
     with closing(verbinde()) as con:
         con.execute("VACUUM")

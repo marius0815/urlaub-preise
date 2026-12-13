@@ -70,12 +70,24 @@ Start: Doppelklick auf **`desktop_starten.bat`** – öffnet http://localhost:81
 
 ## Ablauf eines Laufs
 
-1. liest Reisen und Einstellungen aus `urlaub.db`.
-2. fragt die nächste Reise der Tagesrotation per **headless Browser** auf Google Flights ab
-   (Abflughäfen × Ziele × Datumsproben) und speichert **je Kombination das beste Angebot** in der Datenbank.
-3. vermerkt den Lauf (Status, Suchen, Treffer, Bestpreis) in der Datenbank und in `lauf.log`.
-4. erzeugt aus der Datenbank `best-of.xlsx`, `best-of.html` und die statische Seite
-   und lädt `daten.json` (und `index.html`, falls geändert) nach GitHub Pages.
+1. **Warteschlange:** Aus allen aktiven Reisen werden die *fälligen* nach Dringlichkeit sortiert
+   (lange nicht abgefragt, Bestpreis nah an/unter der Schwelle, Abflug bald). Eine Reise ist
+   frühestens nach `min_abstand_h` Stunden wieder fällig, nach einem Fehlschlag erst nach 2 h.
+   Der Lauf arbeitet fällige Reisen ab, bis das Zeitbudget (`max_laufzeit_min`) verbraucht ist.
+2. **Datumsraster:** Für jede Route (Abflughafen × Ziel) liest der Lauf das Google-Datumsraster
+   (7 × 7 Tage je Abfrage). Wenige Abfragen decken so **jede Variante** ab: jeden Abflugtag im
+   Reisefenster mit jeder Reisedauer zwischen Nächte min. und max. Alle Rasterpreise werden in
+   der Tabelle `raster` gespeichert.
+3. **Detailprüfung:** Die günstigste Variante je Route und die insgesamt günstigsten
+   (`pruefen_top`) werden einzeln gesucht (Hin- und Rückrichtung). Erst damit sind Flugdauer-Limit,
+   Umstiege und Airline geprüft; diese Angebote stehen in `angebote` und zählen als Bestpreis.
+   Zeigt ein späteres Raster für eine Verbindung einen höheren Preis, gilt das alte Angebot
+   nicht mehr.
+4. Lauf in Datenbank und `lauf.log` vermerken, danach Export (Excel, `best-of.html`,
+   statische Seite + GitHub Pages).
+
+Es läuft immer nur ein Abfrage-Lauf gleichzeitig (`lauf.lock`). Hopping-Reisen werden wie
+bisher mit gestuften Startdaten (`schritt_tage`) abgefragt.
 
 ## Logging (`lauf.log`)
 

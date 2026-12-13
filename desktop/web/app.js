@@ -191,9 +191,9 @@ async function vReisen(id, tab){
   if (id === "neu") return reiseEditor(D, null);
   if (!id){
     const aktiv = RL.liste.filter(r => r.aktiv).length;
-    D.innerHTML = `<div class="karte"><h2>Reise auswählen</h2><p class="mut">Links eine Reise anklicken, um Preise, Verlauf und Läufe zu sehen oder sie zu bearbeiten. Mit den Kästchen lassen sich mehrere Reisen auf einmal aktivieren, deaktivieren oder auf ein gemeinsames Reisefenster setzen. Die Reihenfolge (Ziehen am ⠿) ist die Reihenfolge der stündlichen Rotation.</p>
+    D.innerHTML = `<div class="karte"><h2>Reise auswählen</h2><p class="mut">Links eine Reise anklicken, um Preise, Verlauf und Läufe zu sehen oder sie zu bearbeiten. Mit den Kästchen lassen sich mehrere Reisen auf einmal aktivieren, deaktivieren oder auf ein gemeinsames Reisefenster setzen. Die Reihenfolge (Ziehen am ⠿) gilt für Listen und Export; abgefragt wird nach Dringlichkeit (siehe Läufe & Task).</p>
       <div class="zahlen"><div><b>${RL.liste.length}</b><span>Reisen</span></div><div><b>${aktiv}</b><span>aktiv</span></div>
-      <div><b>${RL.liste.filter(r => r.aktiv).reduce((s, r) => s + (r.suchen || 0), 0)}</b><span>Google-Suchen je Rotation</span></div>
+      <div><b>${RL.liste.filter(r => r.aktiv).reduce((s, r) => s + (r.suchen || 0), 0)}</b><span>Google-Abfragen, wenn alle aktiven Reisen einmal dran waren</span></div>
       <div><b>${RL.liste.filter(r => r.konfig_fehler).length}</b><span>mit Konfig-Problem</span></div></div></div>`;
     return;
   }
@@ -296,7 +296,7 @@ function reiseDetail(D, d, tab){
       <div class="karte kpi"><div class="titel">Bestpreis</div><div class="zahl">${b ? eur(b.preis) : "–"}</div><div class="mut">${b ? `${esc(b.orig)} → ${esc(b.dest)} · ${fd(b.dep)}–${fd(b.ret)}` : "noch keine Preise"}</div></div>
       <div class="karte kpi"><div class="titel">Schwelle</div><div class="zahl">${eur(r.schwelle_eur)}</div><div>${b ? abstand(b.preis, r.schwelle_eur) : ""}</div></div>
       <div class="karte kpi"><div class="titel">Reisefenster</div><div class="zahl" style="font-size:18px">${fdl(r.von)} – ${fdl(r.bis)}</div><div class="mut">${tageZw(r.von, r.bis)} Nächte Fenster · ${r.naechte_min}–${r.naechte_max} Nächte Reise</div></div>
-      <div class="karte kpi"><div class="titel">Abfrage je Lauf</div><div class="zahl" style="font-size:18px">${pr.suchen || 0} Suchen</div><div class="mut">ca. ${Math.round((pr.dauer_s || 0) / 60)} Min. · ${pr.kombinationen || 0} Kombinationen</div></div>
+      <div class="karte kpi"><div class="titel">Varianten</div><div class="zahl" style="font-size:18px">${pr.kombinationen || 0}</div><div class="mut">${pr.suchen || 0} Abfragen · ca. ${Math.round((pr.dauer_s || 0) / 60)} Min. je Lauf</div></div>
     </div>
     <div class="karte" style="margin-top:14px"><h2>Preisverlauf <span class="mut" style="font-weight:400">(Tagesbestpreis je Route)</span></h2><div id="r-chart"><p class="lade">Lade …</p></div></div>
     <h3>Bestes Angebot je Route</h3>${routenTabelle(d.routen, r.schwelle_eur)}`;
@@ -380,7 +380,7 @@ async function reiseEditor(el, r){
   const E = r ? JSON.parse(JSON.stringify(r)) : {name: "", aktiv: true, typ: "return", ziele: [], von: start, bis: plusTage(start, 21),
     naechte_min: 10, naechte_max: 14, schwelle_eur: null, max_flugdauer_h: null, personen: 1, notiz: ""};
   const zieleW = E.ziele.map((c, i) => ({code: c, h: E.min_aufenthalt_h ? E.min_aufenthalt_h[i] : null}));
-  el.innerHTML = `${neu ? kopf("Neue Reise", "Wird nach dem Speichern bei der nächsten Rotation abgefragt (falls aktiv).") : ""}
+  el.innerHTML = `${neu ? kopf("Neue Reise", "Wird nach dem Speichern beim nächsten Lauf abgefragt (falls aktiv – neue Reisen sind sofort fällig).") : ""}
     <div id="ed-fehler"></div>
     <div class="formular">
       <div class="karte">
@@ -459,12 +459,11 @@ async function reiseEditor(el, r){
     if (p.fehler){ V.innerHTML = `<div class="hinweis schlecht">${esc(p.fehler)}</div>`; return; }
     const dauerMin = Math.round(p.dauer_s / 60);
     V.innerHTML = `${!p.suchen ? '<div class="hinweis schlecht">Mit diesen Angaben wird nichts abgefragt.</div>' : ""}
-      <div class="zahlen"><div><b>${p.paare.length}</b><span>${k.typ === "hopping" ? "Startdaten" : "Datumspaare"}</span></div>
-        <div><b>${p.kombinationen}</b><span>Kombinationen</span></div><div><b>${p.suchen}</b><span>Google-Suchen</span></div>
+      <div class="zahlen"><div><b>${p.paare.length}</b><span>${k.typ === "hopping" ? "Startdaten" : "Reisedaten (Abflug × Nächte)"}</span></div>
+        <div><b>${p.kombinationen}</b><span>${k.typ === "hopping" ? "Kombinationen" : "Varianten inkl. Routen"}</span></div><div><b>${p.suchen}</b><span>${k.typ === "hopping" ? "Google-Suchen" : `Abfragen (${p.raster} Raster + ${p.pruefungen}× Detail)`}</span></div>
         <div><b>${dauerMin >= 60 ? (dauerMin / 60).toFixed(1).replace(".", ",") + " h" : dauerMin + " min"}</b><span>${p.laeufe_noetig > 1 ? p.laeufe_noetig + " Läufe (Zeitlimit)" : "ca. Dauer"}</span></div></div>
       ${zeitleiste(k, p)}
-      <p class="mut" style="font-size:12.5px;margin:8px 0 0">${esc(p.hinweis)} Abflug: ${p.abflug.map(esc).join(", ")} · Abfahrtstage im Abstand von ${p.schritt_tage} Tagen (<a href="#/einstellungen">ändern</a>).
-      ${k.typ === "return" && k.naechte_min !== k.naechte_max ? `Geprüft werden nur ${k.naechte_min} und ${k.naechte_max} Nächte, nicht die Werte dazwischen.` : ""}</p>`;
+      <p class="mut" style="font-size:12.5px;margin:8px 0 0">${esc(p.hinweis)} Abflug: ${p.abflug.map(esc).join(", ")}${k.typ === "hopping" ? ` · Startdaten im Abstand von ${p.schritt_tage} Tagen` : ""} (<a href="#/einstellungen">ändern</a>).</p>`;
   }
   vorschau();
 
@@ -503,24 +502,45 @@ function zeitleiste(k, p){
   return s + (p.paare.length > 40 ? `<p class="mut" style="font-size:12px">… und ${p.paare.length - 40} weitere</p>` : "");
 }
 
+const KF = {route: "", tage: [0, 1, 2, 3, 4, 5, 6]};
+const WT = ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"];
 async function reiseKalender(T, r){
   T.innerHTML = '<p class="lade">Lade …</p>';
   const nr = ANSICHT, m = await api(`reisen/${r.id}/matrix`); pruefe(nr);
+  if (r.typ !== "return"){ T.innerHTML = '<p class="leer">Der Preiskalender gibt es nur für Hin- und Rückflug-Reisen.</p>'; return; }
   if (!m.length){ T.innerHTML = '<p class="leer">Noch keine Preise für die aktuelle Konfiguration dieser Reise.</p>'; return; }
-  const min = Math.min(...m.map(x => x.preis)), max = Math.max(...m.map(x => x.preis));
-  const farbe = p => { const t = max === min ? 0 : (p - min) / (max - min); return `hsl(${130 - t * 125}, 62%, ${78 - t * 8}%)`; };
   const routen = [...new Set(m.map(x => x.route))].sort();
-  let h = `<p class="mut">Jüngster gefundener Preis je Abflugdatum und Reisedauer. Grün = günstig, rot = teuer (${eur(min)} – ${eur(max)}). Klick öffnet die Suche bei Google.</p>`;
-  for (const rt of routen){
-    const z = m.filter(x => x.route === rt);
-    const deps = [...new Set(z.map(x => x.dep))].sort(), naechte = [...new Set(z.map(x => x.naechte))].sort((a, b) => a - b);
-    h += `<h3>${esc(rt.replace("->", " → "))}</h3><div class="tabelle-wrap"><table class="heat"><thead><tr><th>Abflug</th>${naechte.map(n => `<th>${n} Nächte</th>`).join("")}</tr></thead><tbody>` +
-      deps.map(d => `<tr><th style="text-align:left">${fdl(d)}</th>${naechte.map(n => {
-        const c = z.find(x => x.dep === d && x.naechte === n);
-        return c ? `<td class="w" style="background:${farbe(c.preis)};cursor:pointer" title="Stand ${fzeit(c.abgefragt)}" onclick="window.open('${esc(c.url)}','_blank','noopener')">${eur(c.preis)}</td>` : "<td></td>";
-      }).join("")}</tr>`).join("") + `</tbody></table></div>`;
-  }
-  T.innerHTML = h;
+  if (KF.route && !routen.includes(KF.route)) KF.route = "";
+  T.innerHTML = `<div class="zeile" style="margin-bottom:10px;align-items:flex-end">
+      <label class="feld" style="flex:0 0 220px"><span>Route</span><select id="k-route"><option value="">alle Routen (jeweils günstigste)</option>${routen.map(x => `<option ${KF.route === x ? "selected" : ""} value="${esc(x)}">${esc(x.replace("->", " → "))}</option>`).join("")}</select></label>
+      <div class="feld"><span>Abflug an</span><div class="zeile" style="gap:4px">${[1, 2, 3, 4, 5, 6, 0].map(t => `<label class="chip-cb"><input type="checkbox" data-wt="${t}" ${KF.tage.includes(t) ? "checked" : ""}> ${WT[t]}</label>`).join("")}</div></div>
+    </div><div id="k-inhalt"></div>`;
+  const neu = () => { KF.route = $("#k-route").value; KF.tage = [...T.querySelectorAll("[data-wt]")].filter(c => c.checked).map(c => +c.dataset.wt); kalenderZeichnen(r, m); };
+  $("#k-route").onchange = neu; T.querySelectorAll("[data-wt]").forEach(c => c.onchange = neu);
+  kalenderZeichnen(r, m);
+}
+function kalenderZeichnen(r, m){
+  const wt = iso => new Date(iso + "T12:00:00").getDay();
+  const z = m.filter(x => (!KF.route || x.route === KF.route) && KF.tage.includes(wt(x.dep)));
+  const zelle = {};  // dep|naechte -> guenstigste Variante
+  z.forEach(x => { const k = x.dep + "|" + x.naechte; if (!zelle[k] || x.preis < zelle[k].preis) zelle[k] = x; });
+  const werte = Object.values(zelle);
+  if (!werte.length){ $("#k-inhalt").innerHTML = '<p class="leer">Keine Varianten für diese Auswahl.</p>'; return; }
+  const min = Math.min(...werte.map(x => x.preis)), max = Math.max(...werte.map(x => x.preis));
+  const farbe = p => { const t = max === min ? 0 : (p - min) / (max - min); return `hsl(${130 - t * 125}, 62%, ${78 - t * 8}%)`; };
+  const deps = [...new Set(werte.map(x => x.dep))].sort(), naechte = [...new Set(werte.map(x => x.naechte))].sort((a, b) => a - b);
+  const link = x => x.url;
+  const top = [...werte].sort((a, b) => a.preis - b.preis).slice(0, 10);
+  $("#k-inhalt").innerHTML = `<p class="mut">Jeder Abflugtag × jede Reisedauer, ${KF.route ? "für diese Route" : "jeweils die günstigste Route"}. Grün = günstig, rot = teuer (${eur(min)} – ${eur(max)}). ✓ = im Detail geprüft (Flugdauer, Umstiege); ohne ✓ = Preis aus dem Google-Datumsraster. Klick öffnet die Suche.</p>
+    <div class="tabelle-wrap"><table class="heat"><thead><tr><th>Abflug</th>${naechte.map(n => `<th>${n} N.</th>`).join("")}</tr></thead><tbody>` +
+    deps.map(d => `<tr><th style="text-align:left;white-space:nowrap">${WT[wt(d)]} ${fdl(d)}</th>${naechte.map(n => {
+      const c = zelle[d + "|" + n];
+      return c ? `<td class="w" style="background:${farbe(c.preis)};cursor:pointer;white-space:nowrap" title="${esc(c.orig + " → " + c.dest)} · ${fd(c.dep)}–${fd(c.ret)}${c.airline ? " · " + esc(c.airline) : ""} · Stand ${fzeit(c.abgefragt)}" onclick="window.open('${esc(link(c))}','_blank','noopener')">${eur(c.preis)}${c.geprueft ? " ✓" : ""}${KF.route ? "" : `<br><span style="font-size:10.5px;opacity:.75">${esc(c.orig)}→${esc(c.dest)}</span>`}</td>` : "<td></td>";
+    }).join("")}</tr>`).join("") + `</tbody></table></div>
+    <h3>Günstigste Varianten</h3><div class="tabelle-wrap"><table><thead><tr><th>Route</th><th>Hin – Rück</th><th class="r">Nächte</th><th class="r">Preis</th><th class="r">Δ Schwelle</th><th>Hinflug</th><th>Rückflug</th><th>Airline</th><th>Stand</th><th></th></tr></thead><tbody>` +
+    top.map(a => `<tr><td>${route(a.orig, a.dest)}</td><td>${WT[wt(a.dep)]} ${fd(a.dep)} – ${WT[wt(a.ret)]} ${fd(a.ret)}</td><td class="r">${a.naechte}</td><td class="r preis ${a.unter ? "gut" : ""}">${eur(a.preis)}${a.geprueft ? " ✓" : ""}</td><td class="r">${abstand(a.preis, r.schwelle_eur)}</td>
+      <td>${a.geprueft ? fdauer(a.dauer_hin_min) + " · " + stopps(a.umstiege_hin) : '<span class="mut">ungeprüft</span>'}</td><td>${a.geprueft ? fdauer(a.dauer_rueck_min) + " · " + stopps(a.umstiege_rueck) : ""}</td>
+      <td class="mut">${esc(a.airline)}</td><td class="mut">${alterText(alterH(a.abgefragt))}</td><td><a href="${esc(link(a))}" target="_blank" rel="noopener">Google ↗</a></td></tr>`).join("") + `</tbody></table></div>`;
 }
 
 // ------------------------------------------------------------ Preise
@@ -600,32 +620,22 @@ async function vLaeufe(tab){
   const nr = ANSICHT, [s, reisen, liste] = await Promise.all([api("status"), api("reisen"), tab === "log" ? api("log?tage=7") : api("laeufe?limit=300")]); pruefe(nr);
   const t = s.task || {}, aktiv = reisen.filter(r => r.aktiv);
   const tname = {Ready: "aktiv", Running: "läuft gerade", Disabled: "pausiert", Fehlt: "nicht eingerichtet"}[t.status] || t.status;
-  // Tagesrotation aus state.json
-  const st = s.state || {}, gleicherTag = st.datum === heute();
-  const rot = aktiv.map((r, i) => {
-    const f = gleicherTag ? (st.fehlversuche || {})[r.name] || 0 : 0, res = gleicherTag ? (st.resume || {})[r.name] : 0;
-    let zustand = "offen";
-    if (gleicherTag && i < st.letzter_index) zustand = f >= 2 ? "ausgeschlossen" : "erledigt";
-    if (gleicherTag && i === st.letzter_index) zustand = res ? "teilweise" : f === 1 ? "erneut" : f >= 2 ? "ausgeschlossen" : "erledigt";
-    return {r, zustand, f, res};
-  });
-  const naechste = rot.find(x => x.zustand === "offen" || x.zustand === "teilweise" || x.zustand === "erneut");
+  const ws = s.warteschlange || [], faellig = ws.filter(w => w.faellig);
   M.innerHTML = kopf("Läufe & Task", "Hintergrund-Verarbeitung steuern und überwachen") + `<div class="raster r3">
     <div class="karte"><h2>Hintergrund-Task</h2>
       <p><span class="punkt ${t.status === "Disabled" ? "warn" : t.status === "Fehlt" ? "schlecht" : "gut"}"></span><b>${esc(tname)}</b>${t.intervall ? ` <span class="mut">· alle ${esc(t.intervall.replace(/^PT/, "").replace("H", " Std.").replace("M", " Min."))}</span>` : ""}</p>
       <p class="mut" style="margin:4px 0">Letzter Lauf: ${fzeit(t.letzter)}${t.ergebnis != null && t.letzter ? ` (Code ${t.ergebnis})` : ""}<br>Nächster Lauf: ${t.status === "Disabled" ? "– (pausiert)" : fzeit(t.naechster)}</p>
       <div class="zeile" style="margin-top:10px">${t.status === "Disabled" ? `<button class="btn prim" onclick="taskSetzen(true)">Aktivieren</button>` : t.status !== "Fehlt" ? `<button class="btn" onclick="taskSetzen(false)">Pausieren</button>` : ""}
         <button class="btn" onclick="taskRegistrieren()">${t.status === "Fehlt" ? "Task einrichten" : "Neu einrichten"}</button></div>
-      <p class="mut" style="font-size:12px;margin-bottom:0">Der Task fragt pro Lauf eine Reise ab (Reihenfolge wie in der Reiseliste) und exportiert danach die statische Seite.</p></div>
+      <p class="mut" style="font-size:12px;margin-bottom:0">Jeder Lauf fragt die fälligen Reisen nach Dringlichkeit ab, bis das Zeitbudget verbraucht ist, und exportiert danach die statische Seite.</p></div>
     <div class="karte"><h2>Lauf jetzt starten</h2>
-      <div class="zeile"><button class="btn prim" onclick="laufStart('naechste')" title="${naechste ? esc(naechste.r.name) : "heute alles erledigt"}">Nächste Reise${naechste ? ": " + esc(naechste.r.name) : ""}</button></div>
+      <div class="zeile"><button class="btn prim" onclick="laufStart('naechste')" ${faellig.length ? "" : "disabled"}>Fällige Reisen${faellig.length ? ` (${faellig.length})` : ": keine"}</button></div>
       <div class="zeile" style="margin-top:8px"><select id="l-reise" style="flex:1">${reisen.map(r => `<option>${esc(r.name)}</option>`).join("")}</select><button class="btn" onclick="laufStart('reise')">Diese Reise</button></div>
-      <div class="zeile" style="margin-top:8px"><button class="btn" onclick="laufStart('rotation')">Ganze Tagesrotation</button>
+      <div class="zeile" style="margin-top:8px"><button class="btn" onclick="laufStart('alle')">Alle aktiven Reisen</button>
         <label style="display:flex;gap:6px;align-items:center" class="mut"><input type="checkbox" id="l-sichtbar"> Browser sichtbar</label></div>
-      <p class="mut" style="font-size:12px;margin-bottom:0">„Diese Reise“ verändert die Tagesrotation nicht. Die ganze Rotation pausiert den Task, bis sie fertig ist.</p></div>
-    <div class="karte"><h2>Heutige Rotation</h2>${rot.length ? `<table style="font-size:13px">${rot.map(x => `<tr><td style="padding:3px 6px">${esc(x.r.name)}</td><td style="padding:3px 6px">${
-      {erledigt: '<span class="marke-s gut">erledigt</span>', offen: '<span class="marke-s">offen</span>', teilweise: `<span class="marke-s akzent">teilweise (${x.res})</span>`,
-       erneut: '<span class="marke-s warn">wird wiederholt</span>', ausgeschlossen: '<span class="marke-s schlecht">2× fehlgeschlagen</span>'}[x.zustand]}</td></tr>`).join("")}</table>` : '<p class="mut">Keine aktiven Reisen.</p>'}</div>
+      <p class="mut" style="font-size:12px;margin-bottom:0">Es läuft immer nur eine Abfrage gleichzeitig; ein Task-Lauf während einer Handabfrage wird übersprungen.</p></div>
+    <div class="karte"><h2>Warteschlange</h2>${ws.length ? `<table style="font-size:13px">${ws.map(w => `<tr><td style="padding:3px 6px">${esc(w.name)}</td><td style="padding:3px 6px">${w.faellig ? '<span class="marke-s akzent">fällig</span>' : '<span class="marke-s">wartet</span>'}</td><td style="padding:3px 6px" class="mut" title="${esc(w.gruende.join(", "))}">${w.alter_h == null ? "nie abgefragt" : "vor " + String(w.alter_h).replace(".", ",") + " h"}${w.gruende.length ? " · " + esc(w.gruende[0]) : ""}</td></tr>`).join("")}</table>` : '<p class="mut">Keine aktiven Reisen.</p>'}
+      <p class="mut" style="font-size:12px;margin-bottom:0">Dringlicher: lange nicht abgefragt, Bestpreis nah an der Schwelle, Abflug bald. Nach einem Fehlschlag 2 h Pause.</p></div>
   </div>
   <div class="karte" id="lauf-karte" style="margin-top:14px;${s.lauf.laeuft || s.lauf.ausgabe ? "" : "display:none"}"><div class="kopf" style="margin-bottom:8px"><h2 style="margin:0" id="lauf-titel"></h2><div class="rechts" id="lauf-knoepfe"></div></div><pre class="konsole" id="lauf-aus"></pre></div>
   <div class="reiter" style="margin-top:20px"><a href="#/laeufe/laeufe" class="${tab === "laeufe" ? "an" : ""}">Läufe (Datenbank)</a><a href="#/laeufe/log" class="${tab === "log" ? "an" : ""}">Protokoll (lauf.log)</a></div>
@@ -683,8 +693,10 @@ async function vEinstellungen(){
   M.innerHTML = kopf("Einstellungen", "Gelten für alle Reisen") + `<div id="e-fehler"></div><div class="formular">
     <div class="karte"><h2>Abfrage</h2>
       <div class="feld"><span>Abflughäfen</span><div id="e-abflug"></div><span class="hilfe">Jede Reise wird ab jedem dieser Flughäfen gesucht – jeder zusätzliche Flughafen erhöht die Zahl der Suchen entsprechend.</span></div>
-      <div class="zeile"><label class="feld"><span>Abstand der Abflugtage (Tage)</span><input type="number" min="1" max="14" id="e-schritt" value="${e.schritt_tage}"><span class="hilfe">Kleiner = dichter abgetastet, findet eher den Bestpreis, braucht aber mehr Suchen.</span></label>
-        <label class="feld"><span>Max. Laufzeit je Reise (Minuten)</span><input type="number" min="5" max="180" id="e-laufzeit" value="${e.max_laufzeit_min}"><span class="hilfe">Danach macht der nächste Lauf an derselben Stelle weiter.</span></label></div>
+      <div class="zeile"><label class="feld"><span>Reise frühestens erneut abfragen nach (Stunden)</span><input type="number" min="0" max="48" id="e-abstand" value="${e.min_abstand_h}"><span class="hilfe">Kleiner = aktueller, aber mehr Abfragen bei Google (Sperr-Risiko).</span></label>
+        <label class="feld"><span>Im Detail prüfen je Lauf</span><input type="number" min="1" max="30" id="e-top" value="${e.pruefen_top}"><span class="hilfe">So viele der günstigsten Varianten (plus die beste je Route) werden mit Flugdauer und Umstiegen geprüft.</span></label></div>
+      <div class="zeile"><label class="feld"><span>Zeitbudget je Lauf (Minuten)</span><input type="number" min="5" max="180" id="e-laufzeit" value="${e.max_laufzeit_min}"><span class="hilfe">Ein Lauf fragt fällige Reisen ab, bis das Budget verbraucht ist.</span></label>
+        <label class="feld"><span>Hopping: Abstand der Startdaten (Tage)</span><input type="number" min="1" max="14" id="e-schritt" value="${e.schritt_tage}"></label></div>
       <div class="zeile"><label class="feld"><span>Hopping: Standard-Mindestaufenthalt (Stunden)</span><input type="number" min="1" id="e-hop" value="${e.hopping_min_aufenthalt_h}"></label>
         <label class="feld"><span>Angebote in „Best Of“ (Excel/Handy-Seite)</span><input type="number" min="1" id="e-n" value="${e.n_best}"></label></div>
     </div>
@@ -693,14 +705,14 @@ async function vEinstellungen(){
         <label class="feld" style="flex-direction:row;gap:8px;align-items:center;margin-top:18px"><input type="checkbox" id="e-nach" ${e.verpasste_nachholen ? "checked" : ""}> verpasste Läufe nachholen</label></div>
       <p class="mut" style="font-size:12.5px">Änderungen am Zeitplan wirken erst, wenn der Task neu eingerichtet wird (beim Speichern wählbar).</p>
       <h3>Aufwand mit den aktuellen Reisen</h3>
-      <div class="zahlen" style="grid-template-columns:repeat(2,1fr)"><div><b>${suchen}</b><span>Google-Suchen je Tagesrotation</span></div><div><b>${(suchen * 8.5 / 3600).toFixed(1).replace(".", ",")} h</b><span>geschätzte reine Abfragezeit</span></div></div>
+      <div class="zahlen" style="grid-template-columns:repeat(2,1fr)"><div><b>${suchen}</b><span>Google-Abfragen, bis alle aktiven Reisen einmal dran waren</span></div><div><b>${(reisen.filter(r => r.aktiv).reduce((s, r) => s + (r.dauer_s || 0), 0) / 3600).toFixed(1).replace(".", ",")} h</b><span>geschätzte reine Abfragezeit dafür</span></div></div>
     </div></div>
     <div class="leiste-unten"><button class="btn prim" id="e-speichern">Speichern</button><button class="btn" id="e-abbrechen">Abbrechen</button><span class="dirty"></span></div>`;
   const abflug = tagEingabe($("#e-abflug"), e.abflug.map(c => ({code: c, h: null})), {onChange: () => setzeDirty(true)});
   M.addEventListener("input", function weg(ev){ if (!location.hash.startsWith("#/einstellungen")) return M.removeEventListener("input", weg); setzeDirty(true); });
   $("#e-abbrechen").onclick = () => { setzeDirty(false); zeige(); };
   $("#e-speichern").onclick = async () => {
-    const neu = {abflug: abflug.werte().map(w => w.code), schritt_tage: +$("#e-schritt").value, max_laufzeit_min: +$("#e-laufzeit").value,
+    const neu = {abflug: abflug.werte().map(w => w.code), schritt_tage: +$("#e-schritt").value, min_abstand_h: +$("#e-abstand").value, pruefen_top: +$("#e-top").value, max_laufzeit_min: +$("#e-laufzeit").value,
       hopping_min_aufenthalt_h: +$("#e-hop").value, n_best: +$("#e-n").value, frequenz_minuten: +$("#e-freq").value, verpasste_nachholen: $("#e-nach").checked};
     try {
       await api("einstellungen", {method: "PUT", body: neu});
