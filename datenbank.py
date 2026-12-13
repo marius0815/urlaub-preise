@@ -26,7 +26,7 @@ STANDARD_EINSTELLUNGEN = {
     "max_laufzeit_min": 24,
     "schritt_tage": 4,
     "hopping_min_aufenthalt_h": 48,
-    "frequenz_stunden": 1,
+    "frequenz_minuten": 60,
     "verpasste_nachholen": True,
     "waehrung": "EUR",
 }
@@ -124,6 +124,9 @@ def ist_leer():
 def einstellungen():
     with closing(verbinde()) as con:
         werte = {r["schluessel"]: json.loads(r["wert"]) for r in con.execute("SELECT * FROM einstellungen")}
+    alt = werte.pop("frequenz_stunden", None)  # frueher in Stunden gespeichert
+    if alt is not None and "frequenz_minuten" not in werte:
+        werte["frequenz_minuten"] = int(alt) * 60
     return {**STANDARD_EINSTELLUNGEN, **werte}
 
 
@@ -136,7 +139,7 @@ def pruefe_einstellungen(e):
             raise Ungueltig(f"„{a}“ ist kein Flughafen-Code (3 Buchstaben).")
     aus = {"abflug": abflug}
     for k, lo, hi in (("n_best", 1, 500), ("max_laufzeit_min", 5, 180), ("schritt_tage", 1, 14),
-                      ("hopping_min_aufenthalt_h", 1, 720), ("frequenz_stunden", 1, 24)):
+                      ("hopping_min_aufenthalt_h", 1, 720), ("frequenz_minuten", 5, 1440)):
         if k in e:
             try:
                 v = int(e[k])
@@ -350,7 +353,7 @@ def config_dict():
             k["max_flugdauer_h_pro_richtung"] = r["max_flugdauer_h"]
         konst.append(k)
     return {"waehrung": e["waehrung"], "abflug": e["abflug"],
-            "job": {"zeitplan": {"frequenz_stunden": e["frequenz_stunden"],
+            "job": {"zeitplan": {"frequenz_minuten": e["frequenz_minuten"],
                                  "verpasste_nachholen": e["verpasste_nachholen"]}},
             "ausgaben": {"best_of_excel": {"datei": "best-of.xlsx", "n": e["n_best"]}, "log_datei": "lauf.log"},
             "hopping_min_aufenthalt_h": e["hopping_min_aufenthalt_h"],
@@ -364,7 +367,8 @@ def importiere_config(cfg):
          "n_best": cfg.get("ausgaben", {}).get("best_of_excel", {}).get("n", 20),
          "max_laufzeit_min": cfg.get("max_laufzeit_min", 24),
          "hopping_min_aufenthalt_h": cfg.get("hopping_min_aufenthalt_h", 48),
-         "frequenz_stunden": cfg.get("job", {}).get("zeitplan", {}).get("frequenz_stunden", 1),
+         "frequenz_minuten": cfg.get("job", {}).get("zeitplan", {}).get("frequenz_minuten")
+                             or cfg.get("job", {}).get("zeitplan", {}).get("frequenz_stunden", 1) * 60,
          "verpasste_nachholen": cfg.get("job", {}).get("zeitplan", {}).get("verpasste_nachholen", True)}
     speichere_einstellungen(e)
     vorhanden = {r["name"].lower() for r in reisen()}

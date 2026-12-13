@@ -212,7 +212,7 @@ def _normalisiere(cfg):
     cfg.setdefault("abflug", [])
     cfg.setdefault("ausgaben", {}).setdefault("best_of_excel", {}).setdefault("n", 3)
     cfg["ausgaben"].setdefault("log_datei", "lauf.log")
-    cfg.setdefault("job", {}).setdefault("zeitplan", {"frequenz_stunden": 1, "verpasste_nachholen": True})
+    cfg.setdefault("job", {}).setdefault("zeitplan", {"frequenz_minuten": 60, "verpasste_nachholen": True})
     return cfg
 
 

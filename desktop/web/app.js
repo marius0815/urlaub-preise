@@ -689,7 +689,7 @@ async function vEinstellungen(){
         <label class="feld"><span>Angebote in „Best Of“ (Excel/Handy-Seite)</span><input type="number" min="1" id="e-n" value="${e.n_best}"></label></div>
     </div>
     <div class="karte"><h2>Zeitplan des Hintergrund-Tasks</h2>
-      <div class="zeile"><label class="feld"><span>Alle … Stunden</span><input type="number" min="1" max="24" id="e-freq" value="${e.frequenz_stunden}"></label>
+      <div class="zeile"><label class="feld"><span>Alle … Minuten</span><input type="number" min="5" max="1440" step="5" id="e-freq" value="${e.frequenz_minuten}"></label>
         <label class="feld" style="flex-direction:row;gap:8px;align-items:center;margin-top:18px"><input type="checkbox" id="e-nach" ${e.verpasste_nachholen ? "checked" : ""}> verpasste Läufe nachholen</label></div>
       <p class="mut" style="font-size:12.5px">Änderungen am Zeitplan wirken erst, wenn der Task neu eingerichtet wird (beim Speichern wählbar).</p>
       <h3>Aufwand mit den aktuellen Reisen</h3>
@@ -701,11 +701,11 @@ async function vEinstellungen(){
   $("#e-abbrechen").onclick = () => { setzeDirty(false); zeige(); };
   $("#e-speichern").onclick = async () => {
     const neu = {abflug: abflug.werte().map(w => w.code), schritt_tage: +$("#e-schritt").value, max_laufzeit_min: +$("#e-laufzeit").value,
-      hopping_min_aufenthalt_h: +$("#e-hop").value, n_best: +$("#e-n").value, frequenz_stunden: +$("#e-freq").value, verpasste_nachholen: $("#e-nach").checked};
+      hopping_min_aufenthalt_h: +$("#e-hop").value, n_best: +$("#e-n").value, frequenz_minuten: +$("#e-freq").value, verpasste_nachholen: $("#e-nach").checked};
     try {
       await api("einstellungen", {method: "PUT", body: neu});
       setzeDirty(false); toast("Einstellungen gespeichert", "gut");
-      if ((neu.frequenz_stunden !== e.frequenz_stunden || neu.verpasste_nachholen !== e.verpasste_nachholen) && confirm("Zeitplan geändert. Task jetzt neu einrichten?"))
+      if ((neu.frequenz_minuten !== e.frequenz_minuten || neu.verpasste_nachholen !== e.verpasste_nachholen) && confirm("Zeitplan geändert. Task jetzt neu einrichten?"))
         await aktion(() => api("task/registrieren", {body: {}}), "Task neu eingerichtet");
       zeige();
     } catch (err){ $("#e-fehler").innerHTML = `<div class="hinweis schlecht">${esc(err.message)}</div>`; }

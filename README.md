@@ -109,7 +109,7 @@ Der Job läuft **nur innerhalb eines täglichen Zeitfensters** und darin in fest
 |---|---|---|
 | `zeitfenster.von` | frühester Start am Tag (HH:MM) | `"08:00"` |
 | `zeitfenster.bis` | spätester Lauf am Tag (HH:MM) | `"22:00"` |
-| `frequenz_stunden` | Abstand zwischen Läufen im Fenster | `6` |
+| `frequenz_minuten` | Abstand zwischen Läufen in Minuten | `60` |
 | `verpasste_nachholen` | verpasste Läufe (PC war aus) nachholen? | `false` |
 
 Beispiel `08:00`–`22:00`, alle `6` h → Läufe um **08:00, 14:00, 20:00**. War der PC
@@ -209,7 +209,7 @@ Neue Reise = einfach eine weitere Zeile in die Tabelle einfügen.
 | **Manuell jetzt starten** | Doppelklick auf `run_jetzt.bat` (oder `python flugpreise.py`) |
 | nur eine Reise | `python flugpreise.py --reise Kenia` |
 | schneller Test (Browser sichtbar) | `python flugpreise.py --sichtbar --limit 4` |
-| Zeitplan ändern | `frequenz_stunden` / `verpasste_nachholen` in `config.xlsx` (Reiter „Einstellungen") anpassen, dann `register_task.ps1` erneut ausführen |
+| Zeitplan ändern | „Alle … Minuten" in der Desktop-App unter Einstellungen ändern und den Task neu einrichten lassen |
 | **Updates pausieren** (z. B. Präsentation, Reise gebucht) | PowerShell: `Disable-ScheduledTask -TaskName cron-urlaubspreise` – wieder einschalten mit `Enable-ScheduledTask -TaskName cron-urlaubspreise` (oder Aufgabenplanung → Rechtsklick auf den Task). **Solange pausiert, frieren Excel, HTML und App auf dem letzten Stand ein** – erkennbar am „Stand"-Zeitstempel in der App. |
 | **Alles zurücksetzen** (frisch beginnen, z. B. mit neuer Config) | Doppelklick auf `reset_jetzt.bat`: pausiert den Task, sichert `state.json`, `best-of-data.json`, `historie.json` und `lauf.log` als `*.bak-JJJJ-MM-TT_HHMM`, leert sie und fragt, ob gleich ein erster Lauf starten soll. Danach wird der Task wieder aktiviert (nur, wenn er vorher aktiv war). Bricht ab, wenn gerade eine Abfrage läuft. |
 
@@ -241,7 +241,7 @@ Hinweis für Code-Änderungen: Vor einem `git push` immer erst `git pull` – de
 Lauf committet die `index.html` direkt auf GitHub, der lokale Stand hängt also hinterher.
 
 `register_task.ps1` legt den Task **cron-urlaubspreise** an: täglich ab `von`, alle
-`frequenz_stunden` h bis `bis`, **ohne** Nachholen verpasster Läufe, lautlos via `pythonw`.
+`frequenz_minuten` Minuten bis `bis`, **ohne** Nachholen verpasster Läufe, lautlos via `pythonw`.
 
 ## Status
 
