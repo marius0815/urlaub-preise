@@ -51,6 +51,15 @@ nav .ic{display:block;font-size:19px;line-height:1.25;}
 .fehler{background:var(--card);border:1px solid var(--warn);color:var(--warn);border-radius:10px;padding:8px 12px;margin:0 0 10px;font-size:13.5px;}
 .hinweis{color:var(--mut);font-size:12.5px;margin:4px 2px 12px;}
 .aus{opacity:.55;}
+.tabs{display:flex;gap:6px;margin:0 0 10px;}
+.kal{border-collapse:separate;border-spacing:3px;width:100%;font-size:12.5px;}
+.kal th{font-weight:600;color:var(--mut);font-size:11.5px;padding:2px;white-space:nowrap;}
+.kal th.l{text-align:left;}
+.kal td{text-align:center;border-radius:7px;padding:5px 2px;color:#1a1a18;line-height:1.15;cursor:pointer;}
+.kal td small{display:block;font-size:10px;opacity:.75;}
+.kal td.x{background:transparent;cursor:default;}
+.kalwrap{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:8px;overflow-x:auto;margin:0 0 10px;}
+.alt{color:var(--warn);}
 </style>
 </head>
 <body>
@@ -78,7 +87,11 @@ const fd = iso => iso ? iso.slice(8,10) + "." + iso.slice(5,7) + "." : "";
 const fdLang = iso => iso.slice(8,10) + "." + iso.slice(5,7) + "." + iso.slice(0,4);
 const fdau = mi => mi == null ? "" : Math.floor(mi/60) + "h" + String(mi%60).padStart(2,"0");
 const umst = u => u === 0 ? '<span class="direkt">direkt</span>' : (u == null ? "?" : u + " Stopp" + (u > 1 ? "s" : ""));
-let hFilter = "";
+const alterH = iso => iso ? (Date.now() - new Date(iso).getTime()) / 36e5 : null;
+const alterTxt = iso => { const h = alterH(iso); if(h == null) return ""; if(h < 1) return "gerade eben"; if(h < 36) return "vor " + Math.round(h) + " h"; return "vor " + Math.round(h / 24) + " Tagen"; };
+const WT = ["So","Mo","Di","Mi","Do","Fr","Sa"];
+const wt = iso => new Date(iso + "T12:00:00").getDay();
+let hFilter = "", rTab = "routen", kRoute = "";
 let modus = "abs";
 try{ modus = localStorage.getItem("preismodus") || "abs"; }catch(e){}
 
@@ -110,6 +123,7 @@ function karte(v, mitKonst){
     (v.etappen ? v.etappen.map(e => '<p class="s">' + esc(e.von) + " &#8594; " + esc(e.nach) + " " + fd(e.datum) + " &middot; " + eur(e.preis) + " (" + umst(e.umstiege) + ")</p>").join("") :
       '<p class="s">Hin ' + fdau(v.dauer_hin_min) + " (" + umst(v.umstiege_hin) + ") &middot; R&uuml;ck " + fdau(v.dauer_rueck_min) + " (" + umst(v.umstiege_rueck) + ")</p>") +
     '<p class="s">' + esc(v.airline || "") + (v.url ? ' &middot; <a class="link" href="' + esc(v.url) + '" target="_blank" rel="noopener">Suche &ouml;ffnen</a>' : "") + "</p>" +
+    (v.abgefragt ? '<p class="s' + (alterH(v.abgefragt) > 36 ? " alt" : "") + '">Stand ' + alterTxt(v.abgefragt) + "</p>" : "") +
     (v.unter ? '<span class="badge">unter Schwelle</span>' : "") +
     "</div>" + preisHtml(v) + "</div>";
 }
@@ -137,7 +151,7 @@ function vReisen(){
         ab = "ab " + eur(best.preis);
       }
     }
-    return '<div class="card" style="cursor:pointer" onclick="location.hash=\'#reise/' + i + '\'">' +
+    return '<div class="card" style="cursor:pointer" onclick="rTab=\'routen\';location.hash=\'#reise/' + i + '\'">' +
       '<div><p class="t">' + esc(k.name) + '</p><p class="s">' + k.routen.length + " Routen" + (k.schwelle ? " &middot; Schwelle " + eur(k.schwelle) : "") + "</p></div>" +
       '<div class="preis">' + ab + ' <span style="color:var(--mut)">&#8250;</span></div></div>';
   }).join("") || '<p class="leer">Noch keine Daten.</p>';
@@ -146,8 +160,41 @@ function vReisen(){
 function vReise(i){
   const k = D.konstellationen[i];
   if(!k){ location.hash = "#reisen"; return; }
-  kopf(k.name, (k.schwelle ? "Schwelle " + eur(k.schwelle) + " · " : "") + "beste Verbindung je Route", true);
-  M.innerHTML = k.routen.map(v => karte(v, false)).join("") || '<p class="leer">Noch keine Daten.</p>';
+  const var_ = k.varianten || [];
+  kopf(k.name, (k.von ? fd(k.von) + "–" + fd(k.bis) + " · " + k.naechte[0] + "–" + k.naechte[1] + " Nächte" : "") + (k.schwelle ? " · Schwelle " + eur(k.schwelle) : ""), true, rTab !== "routen");
+  const tabs = var_.length ? '<div class="tabs">' + [["routen","Je Route"],["kalender","Kalender"],["varianten","Varianten"]].map(t =>
+    '<button class="chip' + (rTab === t[0] ? " on" : "") + '" onclick="rTab=\'' + t[0] + '\';vReise(' + i + ')">' + t[1] + "</button>").join("") + "</div>" : "";
+  if(rTab === "kalender" && var_.length){ M.innerHTML = tabs + kalender(k, i); return; }
+  if(rTab === "varianten" && var_.length){
+    const top = var_.slice().sort((a,b) => a.p - b.p).slice(0, 25);
+    M.innerHTML = tabs + '<p class="hinweis">Günstigste Kombinationen aus Abflugtag, Reisedauer und Route. ✓ = im Detail geprüft (Flugdauer, Umstiege).</p>' +
+      top.map(v => '<div class="card"><div><p class="t">' + esc(v.o) + " &#8594; " + esc(v.d) + "</p>" +
+        '<p class="s">' + WT[wt(v.dep)] + " " + fd(v.dep) + " – " + WT[wt(v.ret)] + " " + fd(v.ret) + " · " + v.n + " Nächte</p>" +
+        '<p class="s">' + (v.g ? "✓ geprüft" : "ungeprüft (Datumsraster)") + " · " + alterTxt(v.a) + "</p></div>" +
+        '<div class="preis"' + (k.schwelle && v.p < k.schwelle ? ' style="color:var(--ok-tx)"' : "") + ">" + eur(v.p) + "</div></div>").join("");
+    return;
+  }
+  M.innerHTML = tabs + (k.routen.map(v => karte(v, false)).join("") || '<p class="leer">Noch keine Daten.</p>');
+}
+
+function kalender(k, i){
+  const routen = [...new Set(k.varianten.map(v => v.o + "→" + v.d))].sort();
+  if(kRoute && !routen.includes(kRoute)) kRoute = "";
+  const z = {};
+  k.varianten.filter(v => !kRoute || v.o + "→" + v.d === kRoute).forEach(v => { const key = v.dep + "|" + v.n; if(!z[key] || v.p < z[key].p) z[key] = v; });
+  const w = Object.values(z);
+  const min = Math.min(...w.map(v => v.p)), max = Math.max(...w.map(v => v.p));
+  const farbe = p => { const t = max === min ? 0 : (p - min) / (max - min); return "hsl(" + (130 - t * 125) + ",62%," + (78 - t * 8) + "%)"; };
+  const deps = [...new Set(w.map(v => v.dep))].sort(), ns = [...new Set(w.map(v => v.n))].sort((a,b) => a - b);
+  const url = v => (k.routen.find(r => r.orig === v.o && r.dest === v.d && r.dep === v.dep && r.ret === v.ret) || {}).url ||
+    "https://www.google.com/travel/flights?q=" + encodeURIComponent("Flüge " + v.o + " nach " + v.d + " " + v.dep + " bis " + v.ret);
+  return '<div class="chips"><button class="chip' + (kRoute ? "" : " on") + '" onclick="kRoute=\'\';vReise(' + i + ')">Alle Routen</button>' +
+    routen.map(r => '<button class="chip' + (kRoute === r ? " on" : "") + '" onclick="kRoute=\'' + r + '\';vReise(' + i + ')">' + esc(r) + "</button>").join("") + "</div>" +
+    '<div class="kalwrap"><table class="kal"><tr><th class="l">Abflug</th>' + ns.map(n => "<th>" + n + " N.</th>").join("") + "</tr>" +
+    deps.map(d => '<tr><th class="l">' + WT[wt(d)] + " " + fd(d) + "</th>" + ns.map(n => { const v = z[d + "|" + n];
+      return v ? '<td style="background:' + farbe(v.p) + '" onclick="window.open(\'' + esc(url(v)) + '\',\'_blank\')">' + Number(v.p).toLocaleString("de-DE") + (v.g ? "✓" : "") +
+        (kRoute ? "" : "<small>" + esc(v.o) + "→" + esc(v.d) + "</small>") + "</td>" : '<td class="x"></td>'; }).join("") + "</tr>").join("") +
+    "</table></div><p class=\"hinweis\">Preise in €, grün = günstig, rot = teuer (" + eur(min) + " – " + eur(max) + "). ✓ = geprüft. Antippen öffnet die Suche.</p>";
 }
 
 function setF(i){ hFilter = i < 0 ? "" : NAMEN[i]; vHistorie(); }

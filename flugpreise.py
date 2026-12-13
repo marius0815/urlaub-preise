@@ -752,6 +752,16 @@ def exportiere(veroeffentlichen=True):
     schreibe_excel(ZIEL / PFADE.get("best_of_datei", "best-of.xlsx"), gesamt, n_best, historie)
     schreibe_html(ZIEL / PFADE.get("best_of_html", "best-of.html"), gesamt, n_best, historie, schwellen)
     daten = baue_daten(gesamt, n_best, historie, schwellen)
+    # Fuer die Handy-Seite: Reisefenster und alle Varianten (Preiskalender) je aktiver Reise
+    nach_name = {r["name"]: r for r in db.reisen(nur_aktive=True)}
+    for k in daten["konstellationen"]:
+        r = nach_name.get(k["name"])
+        if not r:
+            continue
+        k.update(von=r["von"], bis=r["bis"], naechte=[r["naechte_min"], r["naechte_max"]], typ=r["typ"])
+        k["varianten"] = [{"o": v["orig"], "d": v["dest"], "dep": v["dep"], "ret": v["ret"], "n": v["naechte"],
+                           "p": v["preis"], "g": 1 if v["geprueft"] else 0, "a": v["abgefragt"]}
+                          for v in db.preis_matrix(r["id"])]
     schreibe_web(ZIEL, daten)
     if veroeffentlichen and PFADE.get("github_pages_repo"):
         veroeffentliche_web(PFADE["github_pages_repo"], daten)
