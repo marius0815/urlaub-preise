@@ -466,13 +466,24 @@ def _parse_raster(text):
 def query_raster(page, orig, dest, dep, ret):
     """Datumsraster um (dep, ret): oeffnet die Suche, klickt 'Kalender' und liest die
     Antwort von GetCalendarGrid mit. None = nichts erhalten (blockiert/geaendert)."""
-    url = search_url(orig, dest, dep, ret)
+    return _kalender_abfrage(page, search_url(orig, dest, dep, ret), "Kalender", "GetCalendarGrid")
+
+
+def query_preisgrafik(page, orig, dest, dep):
+    """One-Way-Preise je Abflugtag (Google 'Preisgrafik', ca. dep-7 bis dep+52 Tage).
+    Liefert {iso_datum: preis} oder None (nichts erhalten)."""
+    z = _kalender_abfrage(page, search_url_oneway(orig, dest, dep), "Preisgrafik", "GetCalendarGraph")
+    return None if z is None else {d: p for d, _, p in z}
+
+
+def _kalender_abfrage(page, url, knopf_name, rpc):
+    """Oeffnet die Suche, klickt den Kalender-/Grafik-Knopf und liest die RPC-Antwort mit."""
     for versuch in range(2):
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(2000)
             handle_consent(page)
-            knopf = page.get_by_role("button", name="Kalender").first
+            knopf = page.get_by_role("button", name=knopf_name).first
             for _ in range(2):  # Google zeigt gelegentlich "Es ist ein Fehler aufgetreten / Neu laden"
                 try:
                     knopf.wait_for(state="visible", timeout=20000)
@@ -483,7 +494,7 @@ def query_raster(page, orig, dest, dep, ret):
                         raise
                     neu.first.click()
             knopf.wait_for(state="visible", timeout=5000)
-            with page.expect_response(lambda r: "GetCalendarGrid" in r.url, timeout=25000) as info:
+            with page.expect_response(lambda r: rpc in r.url, timeout=25000) as info:
                 knopf.click()
             zellen = _parse_raster(info.value.text())
             page.keyboard.press("Escape")
@@ -501,7 +512,7 @@ def _airline(text):
 
 
 _DUR = re.compile(r"(\d+)\s*Std\.?(?:\s*(\d+)\s*Min)?")  # "17 Std." (glatt) ODER "14 Std. 45 Min."
-_PRICE = re.compile(r"(\d[\d.]{2,5})\s?€")
+_PRICE = re.compile(r"(\d[\d.]{0,5})\s?€")  # auch zweistellige One-Way-Preise (z. B. 78 €)
 _STOPS = re.compile(r"(\d+)\s*Stopp")  # "1 Stopp" / "2 Stopps"; Nonstop = 0
 
 
@@ -700,12 +711,19 @@ def _bepreise_feste_kette(page, k, abf, startdatum, stationen, maxdauer_min, sch
         key = (von, nach, datum)
         if key in cache:
             angebote = cache[key]
+            if angebote is None:
+                return None, n_abfragen, 0  # Fehlschlag bereits gezaehlt (gleiche Etappe)
         else:
             angebote = query_leg(page, von, nach, datum)
             n_abfragen += 1
+            if angebote is None:
+                # Google-Aussetzer: kurz warten und einmal wiederholen
+                page.wait_for_timeout(8000)
+                angebote = query_leg(page, von, nach, datum)
+                n_abfragen += 1
             cache[key] = angebote
-        if angebote is None:
-            return None, n_abfragen, 1
+            if angebote is None:
+                return None, n_abfragen, 1
         gueltig = [a for a in angebote if a["dauer_hin_min"] <= maxdauer_min]
         if not gueltig:
             return None, n_abfragen, 0
@@ -790,6 +808,138 @@ def pruefe_kombi(page, orig, dest, dep, ret, maxdauer_min):
             "umstiege_hin": a["umstiege"], "umstiege_rueck": umstiege_rueck, "airline": a["airline"],
             "reisetage": (dt.date.fromisoformat(ret) - dt.date.fromisoformat(dep)).days,
             "url": search_url(orig, dest, dep, ret)}, False
+
+
+def query_multi(page, legs):
+    """Multi-City-Suche: Gesamtpreise (Feld 'gesamte Reise') mit Daten der ersten Etappe.
+    -> [{preis, dauer_hin_min, airline, umstiege}] oder None (nichts geladen)."""
+    url = search_url_kette(legs)
+    orig, dest = legs[0][0], legs[0][1]
+    for versuch in range(2):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(2500)
+            handle_consent(page)
+            page.wait_for_selector("li >> text=/gesamte Reise/", timeout=45000)  # laedt langsamer als Hin/Rueck
+            page.wait_for_timeout(1500)
+            break
+        except Exception:
+            page.wait_for_timeout(3000)
+    else:
+        return None
+    out = []
+    for it in page.locator("li").all():
+        try:
+            txt = (it.get_attribute("aria-label") or "") + " " + it.inner_text()
+        except Exception:
+            continue
+        if "gesamte Reise" not in txt or orig not in txt or dest not in txt:
+            continue
+        pm, dh = _PRICE.search(txt), dur_to_min(txt)
+        if not pm or dh is None:
+            continue
+        air = ""
+        zeilen = [l.strip() for l in txt.splitlines() if l.strip()]
+        for i, l in enumerate(zeilen):
+            if re.match(r"^\d+\s*Std", l):
+                if i > 0 and not any(ch.isdigit() for ch in zeilen[i - 1]):
+                    air = _airline(zeilen[i - 1])
+                break
+        sm = _STOPS.search(txt)
+        out.append({"preis": int(pm.group(1).replace(".", "")), "dauer_hin_min": dh, "airline": air,
+                    "umstiege": int(sm.group(1)) if sm else (0 if "Nonstop" in txt else None)})
+    return sorted(out, key=lambda a: a["preis"])
+
+
+def gabel_ziele(k):
+    """Gabelflug: ziele = [Hinflugziel(e), Rueckflugort(e)], Alternativen mit '/'."""
+    z = k["ziele"]
+    return z[0].split("/"), (z[1] if len(z) > 1 else z[0]).split("/")
+
+
+def suche_link(typ, orig, dest, dep, ret):
+    """Google-Suchlink fuer eine Variante; beim Gabelflug ist dest 'HIN-RUECK' (z. B. BKK-SGN)."""
+    if typ == "gabel" and "-" in dest:
+        hin, rueck = dest.split("-", 1)
+        return search_url_kette([(orig, hin, dep), (rueck, orig, ret)])
+    return search_url(orig, dest, dep, ret)
+
+
+def gabel_preise(page, abflug, hin, rueck, von, bis, nmin, nmax):
+    """Preisgrafiken je Hinflug (Heimat -> Hinziel) und Rueckflug (Rueckort -> Heimat),
+    kombiniert zu allen Varianten im Fenster: [(orig, 'HIN-RUECK', dep, ret, summe)].
+    Liefert (zellen, abfragen, fehlgeschlagen)."""
+    def grafik(o, d, ab, bis_):
+        preise, n, fehl = {}, 0, 0
+        start = ab
+        while start <= bis_:  # eine Grafik deckt ~52 Tage nach dem Startdatum ab
+            n += 1
+            g = query_preisgrafik(page, o, d, start.isoformat())
+            if g is None:
+                page.wait_for_timeout(6000)
+                n += 1
+                g = query_preisgrafik(page, o, d, start.isoformat())
+            if g is None:
+                fehl += 1
+            else:
+                preise.update(g)
+            start += dt.timedelta(days=50)
+        return preise, n, fehl
+    morgen = dt.date.today() + dt.timedelta(days=1)
+    erster = max(von, morgen)
+    hinp, rueckp, n_ges, fehl_ges = {}, {}, 0, 0
+    for a in abflug:
+        for h in hin:
+            hinp[(a, h)], n, f = grafik(a, h, erster, bis - dt.timedelta(days=nmin))
+            n_ges += n; fehl_ges += f
+        for r in rueck:
+            rueckp[(r, a)], n, f = grafik(r, a, erster + dt.timedelta(days=nmin), bis)
+            n_ges += n; fehl_ges += f
+    zellen = []
+    for dep, ret in varianten(von, bis, nmin, nmax):
+        for a in abflug:
+            for h in hin:
+                ph = hinp[(a, h)].get(dep.isoformat())
+                if ph is None:
+                    continue
+                for r in rueck:
+                    pr = rueckp[(r, a)].get(ret.isoformat())
+                    if pr is not None:
+                        zellen.append((a, f"{h}-{r}", dep.isoformat(), ret.isoformat(), ph + pr))
+    return zellen, n_ges, fehl_ges
+
+
+def pruefe_gabel(page, orig, dest, dep, ret, maxdauer_min, mit_multi=True):
+    """Detailpruefung einer Gabelflug-Variante: Hin- und Rueckflug als Einzelflug und
+    (optional) als Multi-City-Ticket; das Guenstigere gewinnt. -> (angebot|None, blockiert)."""
+    hin, rueck = dest.split("-", 1)
+    h = query_leg(page, orig, hin, dep)
+    r = query_leg(page, rueck, orig, ret) if h is not None else None
+    if h is None or r is None:
+        return None, True
+    h = [a for a in h if a["dauer_hin_min"] <= maxdauer_min]
+    r = [a for a in r if a["dauer_hin_min"] <= maxdauer_min]
+    if not h or not r:
+        return None, False
+    bh, br = min(h, key=lambda a: a["preis"]), min(r, key=lambda a: a["preis"])
+    preis, ticket = bh["preis"] + br["preis"], "Einzelflüge"
+    airline = ", ".join(dict.fromkeys(x for x in (bh["airline"], br["airline"]) if x))
+    dauer_hin, umst_hin = bh["dauer_hin_min"], bh["umstiege"]
+    if mit_multi:
+        m = query_multi(page, [(orig, hin, dep), (rueck, orig, ret)])
+        m = [a for a in (m or []) if a["dauer_hin_min"] <= maxdauer_min]
+        if m and m[0]["preis"] < preis:
+            preis, ticket, airline = m[0]["preis"], "Multi-City-Ticket", m[0]["airline"]
+            dauer_hin, umst_hin = m[0]["dauer_hin_min"], m[0]["umstiege"]
+    etappen = [{"von": orig, "nach": hin, "datum": dep, "preis": bh["preis"], "dauer_min": bh["dauer_hin_min"],
+                "umstiege": bh["umstiege"], "airline": bh["airline"]},
+               {"von": rueck, "nach": orig, "datum": ret, "preis": br["preis"], "dauer_min": br["dauer_hin_min"],
+                "umstiege": br["umstiege"], "airline": br["airline"]}]
+    return {"orig": orig, "dest": dest, "dep": dep, "ret": ret, "preis": preis,
+            "dauer_hin_min": dauer_hin, "dauer_rueck_min": br["dauer_hin_min"],
+            "umstiege_hin": umst_hin, "umstiege_rueck": br["umstiege"], "airline": f"{airline[:40]} ({ticket})",
+            "reisetage": (dt.date.fromisoformat(ret) - dt.date.fromisoformat(dep)).days,
+            "etappen": etappen, "url": suche_link("gabel", orig, dest, dep, ret)}, False
 
 
 def _kandidaten(zellen, n_top):
@@ -945,6 +1095,38 @@ def main():
                         resume[name] = start + verarbeitet
                     else:
                         resume.pop(name, None)
+                elif k["typ"] == "gabel":
+                    nmin, nmax = k.get("naechte", [7, 7])
+                    var = varianten(von, bis, nmin, nmax)
+                    if not var:
+                        ueberspringen("KONFIG_FEHLER", f"Naechte {nmin}-{nmax} passen nicht in das Reisefenster "
+                                      f"{k['zeitraum']} - Zeitraum verlaengern oder Naechte verringern")
+                        continue
+                    hin, rueck = gabel_ziele(k)
+                    n_top = einst.get("pruefen_top", 6)
+                    # 1) Preisgrafiken: je Hinflug- und Rueckflug-Strecke eine Abfrage fuer alle Tage
+                    zellen, n, fehl = gabel_preise(page, abflug, hin, rueck, von, bis, nmin, nmax)
+                    abfragen += n
+                    gesamt_abfragen += n
+                    blockiert += fehl
+                    gueltige = len(zellen)
+                    db.speichere_raster(lauf_id, k.get("id"), zellen)
+                    # 2) Detailpruefung: Einzelfluege + (fuer die guenstigsten) Multi-City-Ticket
+                    routen_n = len({(z[0], z[1]) for z in zellen})
+                    erfolge = 0
+                    for orig, dest, dep, ret, _ in _kandidaten(zellen, n_top):
+                        if erfolge >= n_top + min(routen_n, 8) or time.time() > deadline:
+                            abgebrochen = abgebrochen or time.time() > deadline
+                            break
+                        mit_multi = erfolge < n_top
+                        gesamt_abfragen += 3 if mit_multi else 2
+                        angebot, blk = pruefe_gabel(page, orig, dest, dep, ret, maxdauer_min, mit_multi)
+                        if blk:
+                            blockiert += 1
+                        if angebot:
+                            erfolge += 1
+                            funde.append(angebot)
+                    hinweis = f"{len(var)} Reisedaten, {gueltige} Varianten mit Preis, {len(funde)} geprueft"
                 else:
                     nmin, nmax = k.get("naechte", [7, 7])
                     var = {(d.isoformat(), r.isoformat()) for d, r in varianten(von, bis, nmin, nmax)}

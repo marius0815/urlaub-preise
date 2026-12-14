@@ -96,6 +96,23 @@ def proben(r, e=None):
         dauer = suchen * 8.5
         info.update(varianten=len(paare), kacheln=0, pruefungen=0,
                     hinweis="Hopping: je Startdatum und Abflughafen wird jede Etappe einzeln gesucht (Schätzung).")
+    elif k["typ"] == "gabel":
+        nmin, nmax = k["naechte"]
+        var = fp.varianten(von, bis, nmin, nmax)
+        hin, rueck = fp.gabel_ziele(k) if len(k["ziele"]) == 2 else ([], [])
+        ab = len(e["abflug"])
+        routen = ab * len(hin) * len(rueck)
+        kombis = len(var) * routen
+        grafiken = ab * (len(hin) + len(rueck)) * max(1, math.ceil(((bis - von).days + 1) / 50))
+        top = e.get("pruefen_top", 6)
+        pruef = min(kombis, top + min(routen, 8)) if kombis else 0
+        suchen = grafiken + 2 * pruef + min(pruef, top)
+        dauer = grafiken * 10 + pruef * 14 + min(pruef, top) * 20
+        paare = [[d.isoformat(), r_.isoformat()] for d, r_ in var]
+        info.update(varianten=len(var), kacheln=0, raster=grafiken, pruefungen=pruef,
+                    hinweis=f"Gabelflug: Hin- und Rückflug je Strecke über die Google-Preisgrafik ({grafiken} Abfragen, "
+                            f"alle Tage auf einmal), kombiniert zu allen Varianten mit {nmin}–{nmax} Nächten. Die günstigsten "
+                            f"werden als Einzelflüge und als Multi-City-Ticket geprüft, das Günstigere zählt.")
     else:
         nmin, nmax = k["naechte"]
         var = fp.varianten(von, bis, nmin, nmax)
@@ -448,7 +465,8 @@ class Handler(BaseHTTPRequestHandler):
             if teile[2:] == ["duplizieren"] and m == "POST":
                 return duplizieren(rid)
             if teile[2:] == ["matrix"] and m == "GET":
-                return [{**x, "url": fp.search_url(x["orig"], x["dest"], x["dep"], x["ret"])} for x in db.preis_matrix(rid)]
+                typ = (db.reise(rid) or {}).get("typ", "return")
+                return [{**x, "url": fp.suche_link(typ, x["orig"], x["dest"], x["dep"], x["ret"])} for x in db.preis_matrix(rid)]
         if pfad == "proben" and m == "POST":
             b = self._body()
             return proben(b["reise"])

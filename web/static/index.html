@@ -88,12 +88,19 @@ const fdLang = iso => iso.slice(8,10) + "." + iso.slice(5,7) + "." + iso.slice(0
 const fdau = mi => mi == null ? "" : Math.floor(mi/60) + "h" + String(mi%60).padStart(2,"0");
 // Google-Flights-Suchlink mit Route und Daten (gleicher tfs-Bauplan wie flugpreise.search_url)
 const TFS_TPL = "CBwQAhoeEgoyMDI2LTA4LTA4agcIARIDRlJBcgcIARIDTUJBGh4SCjIwMjYtMDgtMjJqBwgBEgNNQkFyBwgBEgNGUkFAAUgBcAGCAQsI____________AZgBAQ";
+const tfsB64 = b => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 function suchUrl(o, d, dep, ret){
-  const b = [...atob(TFS_TPL.replace(/-/g, "+").replace(/_/g, "/") + "==")].map(c => c.charCodeAt(0));
-  const put = (pos, s) => [...s].forEach((c, j) => b[pos + j] = c.charCodeAt(0));
+  const t = [...atob(TFS_TPL.replace(/-/g, "+").replace(/_/g, "/") + "==")].map(c => c.charCodeAt(0));
+  if (d.includes("-")){  // Gabelflug "HIN-RUECK": Multi-City (wie flugpreise.search_url_kette)
+    const [hin, rueck] = d.split("-");
+    const leg = (von, nach, datum) => { const l = t.slice(4, 36), put = (p, s) => [...s].forEach((c, j) => l[p + j] = c.charCodeAt(0));
+      put(4, datum); put(20, von); put(29, nach); return l; };
+    return "https://www.google.com/travel/flights/search?tfs=" +
+      tfsB64([...t.slice(0, 4), ...leg(o, hin, dep), ...leg(rueck, o, ret), ...t.slice(68, -1), 3]);
+  }
+  const put = (pos, s) => [...s].forEach((c, j) => t[pos + j] = c.charCodeAt(0));
   put(8, dep); put(24, o); put(33, d); put(40, ret); put(56, d); put(65, o);
-  return "https://www.google.com/travel/flights/search?tfs=" +
-    btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return "https://www.google.com/travel/flights/search?tfs=" + tfsB64(t);
 }
 const umst = u => u === 0 ? '<span class="direkt">direkt</span>' : (u == null ? "?" : u + " Stopp" + (u > 1 ? "s" : ""));
 const alterH = iso => iso ? (Date.now() - new Date(iso).getTime()) / 36e5 : null;

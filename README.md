@@ -89,6 +89,14 @@ Start: Doppelklick auf **`desktop_starten.bat`** – öffnet http://localhost:81
 Es läuft immer nur ein Abfrage-Lauf gleichzeitig (`lauf.lock`). Hopping-Reisen werden wie
 bisher mit gestuften Startdaten (`schritt_tage`) abgefragt.
 
+**Gabelflug (Open Jaw):** Hinflug zu einem Ort (z. B. `BKK`), Rückflug von einem anderen Ort
+(z. B. `HAN/DAD/SGN`) zurück zum Abflughafen; der Weg dazwischen wird nicht geplant. Gespeichert
+als `ziele = [Hinziel(e), Rückort(e)]`, die Route heißt `HIN-RUECK` (z. B. `FRA->BKK-SGN`).
+Ablauf: je Hin- und Rückstrecke eine Google-**Preisgrafik** (One-Way-Preise für ca. 60 Tage auf
+einmal), kombiniert zu allen Varianten (Abflugtag × Nächte) → Tabelle `raster`. Die günstigsten
+werden geprüft: beide Flüge einzeln (Dauer-Limit) und für die besten `pruefen_top` zusätzlich als
+**Multi-City-Ticket** – der günstigere Gesamtpreis zählt (Airline-Feld nennt die Ticketart).
+
 ## Logging (`lauf.log`)
 
 Da zur Laufzeit **keine KI** mitläuft, ist das Log die einzige Kontrolle, ob ein Lauf

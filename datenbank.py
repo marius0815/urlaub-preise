@@ -18,7 +18,7 @@ from pathlib import Path
 
 # URLAUB_DB: anderer Pfad, z. B. fuer Tests mit einer Kopie
 DB_PFAD = Path(os.environ.get("URLAUB_DB") or Path(__file__).resolve().parent / "urlaub.db")
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 STANDARD_EINSTELLUNGEN = {
     "abflug": ["FRA"],
@@ -42,8 +42,8 @@ CREATE TABLE IF NOT EXISTS reisen (
     id               INTEGER PRIMARY KEY,
     name             TEXT NOT NULL UNIQUE COLLATE NOCASE,
     aktiv            INTEGER NOT NULL DEFAULT 1,
-    typ              TEXT NOT NULL DEFAULT 'return' CHECK (typ IN ('return', 'hopping')),
-    ziele            TEXT NOT NULL,       -- JSON-Liste, z. B. ["BKK", "SYD/AKL"]
+    typ              TEXT NOT NULL DEFAULT 'return' CHECK (typ IN ('return', 'hopping', 'gabel')),
+    ziele            TEXT NOT NULL,       -- JSON-Liste, z. B. ["BKK", "SYD/AKL"]; gabel: [Hinziel(e), Rueckort(e)]
     min_aufenthalt_h TEXT,                -- JSON-Liste je Station (nur Hopping)
     von              TEXT NOT NULL,       -- ISO-Datum, Beginn Reisefenster
     bis              TEXT NOT NULL,       -- ISO-Datum, Ende Reisefenster
@@ -122,9 +122,29 @@ def verbinde(pfad=None):
     con.execute("PRAGMA journal_mode = WAL")
     if con.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
         con.executescript(_SCHEMA)
+        _typ_check_erweitern(con)
         con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         con.commit()
     return con
+
+
+def _typ_check_erweitern(con):
+    """Schema 3: Reisetyp 'gabel' zulassen. SQLite kann CHECK-Regeln nicht aendern -
+    daher Tabelle 'reisen' neu anlegen und Daten uebernehmen (ids bleiben erhalten)."""
+    sql = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='reisen'").fetchone()[0]
+    if "'gabel'" in sql:
+        return
+    con.commit()
+    con.execute("PRAGMA foreign_keys = OFF")
+    neu = sql.replace("CHECK (typ IN ('return', 'hopping'))", "CHECK (typ IN ('return', 'hopping', 'gabel'))")
+    neu = neu.replace("CREATE TABLE reisen", "CREATE TABLE reisen_neu", 1)
+    con.executescript(f"""BEGIN;
+        {neu};
+        INSERT INTO reisen_neu SELECT * FROM reisen;
+        DROP TABLE reisen;
+        ALTER TABLE reisen_neu RENAME TO reisen;
+        COMMIT;""")
+    con.execute("PRAGMA foreign_keys = ON")
 
 
 def ist_leer():
@@ -227,8 +247,8 @@ def pruefe_reise(r, alle=None):
     if name and any(x["name"].lower() == name.lower() and x["id"] != r.get("id") for x in alle):
         fehler.append(f"Es gibt schon eine Reise „{name}“.")
     typ = r.get("typ") or "return"
-    if typ not in ("return", "hopping"):
-        fehler.append("Typ muss 'return' oder 'hopping' sein.")
+    if typ not in ("return", "hopping", "gabel"):
+        fehler.append("Typ muss 'return', 'hopping' oder 'gabel' sein.")
     ziele = []
     for z in r.get("ziele") or []:
         z = re.sub(r"\s*/\s*", "/", str(z).strip().upper())
@@ -236,7 +256,11 @@ def pruefe_reise(r, alle=None):
             fehler.append(f"„{z}“ ist kein Flughafen-Code (3 Buchstaben, mehrere mit /).")
         if z:
             ziele.append(z)
-    if not ziele:
+    if typ == "gabel":
+        # genau zwei Eintraege: Hinflugziel(e) und Rueckflugort(e), Alternativen mit '/'
+        if len(ziele) != 2:
+            fehler.append("Gabelflug: Hinflugziel und Rückflugort angeben.")
+    elif not ziele:
         fehler.append("Mindestens ein Ziel angeben.")
     von, bis = str(r.get("von") or ""), str(r.get("bis") or "")
     try:
@@ -256,7 +280,7 @@ def pruefe_reise(r, alle=None):
             fehler.append("Nächte müssen mindestens 1 sein.")
         elif nmax < nmin:
             fehler.append("Nächte max. ist kleiner als Nächte min.")
-        elif dvon and dbis and typ == "return" and nmin > (dbis - dvon).days:
+        elif dvon and dbis and typ in ("return", "gabel") and nmin > (dbis - dvon).days:
             fehler.append(f"Mindestens {nmin} Nächte passen nicht ins Reisefenster "
                           f"({(dbis - dvon).days} Nächte) – dann wird nichts abgefragt.")
     aufenthalt = None
@@ -484,9 +508,10 @@ def aktuelle_angebote(r):
     for z in zeilen:
         a = _angebot(z, r["schwelle_eur"])
         neuer = raster.get((a["orig"], a["dest"], a["dep"], a["ret"]))
-        if neuer and neuer["abgefragt"] > a["abgefragt"] and neuer["preis"] > a["preis"] + 5:
+        if r["typ"] == "return" and neuer and neuer["abgefragt"] > a["abgefragt"] and neuer["preis"] > a["preis"] + 5:
             continue  # spaeteres Datumsraster: so guenstig gibt es die Verbindung nicht mehr
-        if r["typ"] == "return" and not r["naechte_min"] <= a["reisetage"] <= r["naechte_max"]:
+            # (Gabelflug nicht: dort ist das Raster eine Einzelflug-Summe, Multi-City kann darunter liegen)
+        if r["typ"] in ("return", "gabel") and not r["naechte_min"] <= a["reisetage"] <= r["naechte_max"]:
             continue
         aus.append(a)
     return aus
@@ -538,7 +563,7 @@ def preis_matrix(reise_id):
     """Alle Varianten (Route x Abflugtag x Naechte) der aktuellen Reise-Konfiguration:
     juengster Rasterpreis, ergaenzt um das im Detail gepruefte Angebot (Dauer, Airline)."""
     r = reise(reise_id)
-    if not r or r["typ"] != "return":
+    if not r or r["typ"] not in ("return", "gabel"):
         return []
     heute = dt.date.today().isoformat()
     with closing(verbinde()) as con:

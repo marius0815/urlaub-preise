@@ -276,8 +276,8 @@ function reiseDetail(D, d, tab){
   const fenster = r.bis < heute() ? '<span class="marke-s warn">Fenster vorbei</span>' : r.von <= heute() ? '<span class="marke-s akzent">Fenster läuft</span>' : "";
   let h = `<div class="kopf" style="margin-bottom:10px"><div><h1>${esc(r.name)}</h1><div class="unter">
       ${r.aktiv ? '<span class="marke-s gut">aktiv</span>' : '<span class="marke-s">inaktiv</span>'} ${fenster}
-      ${r.typ === "hopping" ? '<span class="marke-s akzent">Hopping</span>' : ""} ·
-      ${r.ziele.map(z => `<b${ortTitel(z)}>${esc(z)}</b>${flughafenName(z) ? ' <span class="mut">' + esc(flughafenName(z)) + "</span>" : ""}`).join(", ")}</div></div>
+      ${r.typ === "hopping" ? '<span class="marke-s akzent">Hopping</span>' : r.typ === "gabel" ? '<span class="marke-s akzent">Gabelflug</span>' : ""} ·
+      ${r.typ === "gabel" ? `Hin nach <b>${esc(r.ziele[0] || "")}</b>, zurück ab <b>${esc(r.ziele[1] || "")}</b>` : r.ziele.map(z => `<b${ortTitel(z)}>${esc(z)}</b>${flughafenName(z) ? ' <span class="mut">' + esc(flughafenName(z)) + "</span>" : ""}`).join(", ")}</div></div>
     <div class="rechts"><button class="btn" onclick="reiseAktiv(${r.id}, ${!r.aktiv})">${r.aktiv ? "Deaktivieren" : "Aktivieren"}</button>
       <button class="btn" onclick="reiseAbfragen('${esc(r.name).replace(/'/g, "\\'")}', ${r.aktiv})">Jetzt abfragen</button>
       <button class="btn" onclick="reiseDuplizieren(${r.id})">Duplizieren</button>
@@ -379,16 +379,22 @@ async function reiseEditor(el, r){
   const start = plusTage(heute(), 60);
   const E = r ? JSON.parse(JSON.stringify(r)) : {name: "", aktiv: true, typ: "return", ziele: [], von: start, bis: plusTage(start, 21),
     naechte_min: 10, naechte_max: 14, schwelle_eur: null, max_flugdauer_h: null, personen: 1, notiz: ""};
-  const zieleW = E.ziele.map((c, i) => ({code: c, h: E.min_aufenthalt_h ? E.min_aufenthalt_h[i] : null}));
+  const istGabel = E.typ === "gabel";
+  const zieleW = istGabel ? [] : E.ziele.map((c, i) => ({code: c, h: E.min_aufenthalt_h ? E.min_aufenthalt_h[i] : null}));
+  const codes = s => (s || "").split("/").filter(Boolean).map(c => ({code: c, h: null}));
+  const hinW = istGabel ? codes(E.ziele[0]) : [], rueckW = istGabel ? codes(E.ziele[1]) : [];
   el.innerHTML = `${neu ? kopf("Neue Reise", "Wird nach dem Speichern beim nächsten Lauf abgefragt (falls aktiv – neue Reisen sind sofort fällig).") : ""}
     <div id="ed-fehler"></div>
     <div class="formular">
       <div class="karte">
         <div class="zeile"><label class="feld" style="flex:2"><span>Name</span><input id="f-name" value="${esc(E.name)}" placeholder="z. B. Thailand Ostern"></label>
           <label class="feld" style="flex:0 0 auto;flex-direction:row;align-items:center;gap:8px;margin-top:18px"><input type="checkbox" id="f-aktiv" ${E.aktiv ? "checked" : ""}> aktiv</label></div>
-        <div class="feld"><span>Art der Reise</span><div class="seg" id="f-typ"><button type="button" data-v="return">Hin und zurück</button><button type="button" data-v="hopping">Hopping (Rundreise)</button></div>
+        <div class="feld"><span>Art der Reise</span><div class="seg" id="f-typ"><button type="button" data-v="return">Hin und zurück</button><button type="button" data-v="gabel">Gabelflug</button><button type="button" data-v="hopping">Hopping (Rundreise)</button></div>
           <span class="hilfe" id="typ-hilfe"></span></div>
-        <div class="feld"><span id="ziele-label">Ziele</span><div id="f-ziele"></div><span class="hilfe" id="ziele-hilfe"></span></div>
+        <div class="feld" id="f-ziele-feld"><span id="ziele-label">Ziele</span><div id="f-ziele"></div><span class="hilfe" id="ziele-hilfe"></span></div>
+        <div id="f-gabel" style="display:none"><div class="zeile" style="align-items:flex-start"><div class="feld"><span>Hinflug nach</span><div id="f-hin"></div></div>
+          <div class="feld"><span>Rückflug ab</span><div id="f-rueck"></div></div></div>
+          <span class="hilfe" style="display:block;margin:-6px 0 12px">Mehrere Flughäfen je Feld möglich – jeder wird abgefragt, z. B. Rückflug ab HAN, DAD oder SGN. Der Weg dazwischen wird nicht geplant.</span></div>
         <div class="zeile"><label class="feld"><span>Reisefenster von</span><input type="date" id="f-von" value="${E.von}"></label>
           <label class="feld"><span>bis</span><input type="date" id="f-bis" value="${E.bis}"></label></div>
         <div class="chips" style="margin:-4px 0 12px">
@@ -409,11 +415,17 @@ async function reiseEditor(el, r){
       <button class="btn" id="ed-abbrechen">Abbrechen</button><span class="dirty"></span></div>`;
 
   const tags = tagEingabe($("#f-ziele", el), zieleW, {hopping: E.typ === "hopping", standardH: e.hopping_min_aufenthalt_h, onChange: geaendert});
+  const hinT = tagEingabe($("#f-hin", el), hinW, {onChange: geaendert});
+  const rueckT = tagEingabe($("#f-rueck", el), rueckW, {onChange: geaendert});
   function setzeTyp(t){
     E.typ = t;
     $$("#f-typ button", el).forEach(b => b.classList.toggle("an", b.dataset.v === t));
+    $("#f-ziele-feld", el).style.display = t === "gabel" ? "none" : "";
+    $("#f-gabel", el).style.display = t === "gabel" ? "" : "none";
     $("#typ-hilfe", el).textContent = t === "hopping"
       ? "Rundreise: Abflughafen → Station 1 → Station 2 → … → zurück. Je Station ein Mindestaufenthalt in Stunden."
+      : t === "gabel"
+      ? "Hinflug zu einem Ort, Rückflug von einem anderen Ort zurück zum Abflughafen (Open Jaw). Geprüft werden Einzelflüge und Multi-City-Ticket."
       : "Hin- und Rückflug zum selben Ziel. Jedes Ziel wird separat abgefragt, der günstigste Preis je Route gemerkt.";
     $("#ziele-label", el).textContent = t === "hopping" ? "Stationen in Reihenfolge (Mindestaufenthalt in Stunden)" : "Ziele (Flughafen-Codes)";
     $("#ziele-hilfe", el).textContent = "Eingabe mit Enter oder Komma. Mehrere Flughäfen einer Stadt mit „/“, z. B. „SYD/AKL“.";
@@ -433,7 +445,8 @@ async function reiseEditor(el, r){
     const w = tags.werte();
     const num = id => { const v = $(id, el).value; return v === "" ? null : +v; };
     return {...E, name: $("#f-name", el).value.trim(), aktiv: $("#f-aktiv", el).checked, typ: E.typ,
-      ziele: w.map(x => x.code), min_aufenthalt_h: E.typ === "hopping" ? w.map(x => x.h) : null,
+      ziele: E.typ === "gabel" ? [hinT.werte(), rueckT.werte()].map(l => l.map(x => x.code).join("/")).filter(Boolean) : w.map(x => x.code),
+      min_aufenthalt_h: E.typ === "hopping" ? w.map(x => x.h) : null,
       von: $("#f-von", el).value, bis: $("#f-bis", el).value, naechte_min: num("#f-nmin"), naechte_max: num("#f-nmax"),
       schwelle_eur: num("#f-schwelle"), max_flugdauer_h: num("#f-maxdauer"), personen: num("#f-personen") || 1,
       notiz: $("#f-notiz", el).value};
@@ -447,20 +460,21 @@ async function reiseEditor(el, r){
     if (!V) return;
     const warn = [];
     if (!k.ziele.length) warn.push("Noch kein Ziel eingetragen.");
+    else if (k.typ === "gabel" && k.ziele.length < 2) warn.push("Hinflugziel und Rückflugort angeben.");
     if (!k.von || !k.bis) warn.push("Reisefenster unvollständig.");
     else if (k.bis < k.von) warn.push("Das Reisefenster endet vor seinem Beginn.");
     else if (k.bis < heute()) warn.push("Das Reisefenster liegt in der Vergangenheit.");
     if (k.naechte_min && k.naechte_max && k.naechte_max < k.naechte_min) warn.push("Nächte max. ist kleiner als min.");
-    if (k.von && k.bis && k.typ === "return" && k.naechte_min > tageZw(k.von, k.bis))
+    if (k.von && k.bis && k.typ !== "hopping" && k.naechte_min > tageZw(k.von, k.bis))
       warn.push(`Mindestens ${k.naechte_min} Nächte passen nicht ins Fenster (${tageZw(k.von, k.bis)} Nächte) – es würde nichts abgefragt.`);
-    if (warn.length || !k.ziele.length){ V.innerHTML = warn.map(w => `<div class="hinweis warn">${esc(w)}</div>`).join(""); return; }
+    if (warn.length){ V.innerHTML = warn.map(w => `<div class="hinweis warn">${esc(w)}</div>`).join(""); return; }
     let p;
     try { p = await api("proben", {body: {reise: k}}); } catch (e){ V.innerHTML = `<div class="hinweis schlecht">${esc(e.message)}</div>`; return; }
     if (p.fehler){ V.innerHTML = `<div class="hinweis schlecht">${esc(p.fehler)}</div>`; return; }
     const dauerMin = Math.round(p.dauer_s / 60);
     V.innerHTML = `${!p.suchen ? '<div class="hinweis schlecht">Mit diesen Angaben wird nichts abgefragt.</div>' : ""}
       <div class="zahlen"><div><b>${p.paare.length}</b><span>${k.typ === "hopping" ? "Startdaten" : "Reisedaten (Abflug × Nächte)"}</span></div>
-        <div><b>${p.kombinationen}</b><span>${k.typ === "hopping" ? "Kombinationen" : "Varianten inkl. Routen"}</span></div><div><b>${p.suchen}</b><span>${k.typ === "hopping" ? "Google-Suchen" : `Abfragen (${p.raster} Raster + ${p.pruefungen}× Detail)`}</span></div>
+        <div><b>${p.kombinationen}</b><span>${k.typ === "hopping" ? "Kombinationen" : "Varianten inkl. Routen"}</span></div><div><b>${p.suchen}</b><span>${k.typ === "hopping" ? "Google-Suchen" : k.typ === "gabel" ? `Abfragen (${p.raster} Preisgrafik + ${p.pruefungen}× Detail)` : `Abfragen (${p.raster} Raster + ${p.pruefungen}× Detail)`}</span></div>
         <div><b>${dauerMin >= 60 ? (dauerMin / 60).toFixed(1).replace(".", ",") + " h" : dauerMin + " min"}</b><span>${p.laeufe_noetig > 1 ? p.laeufe_noetig + " Läufe (Zeitlimit)" : "ca. Dauer"}</span></div></div>
       ${zeitleiste(k, p)}
       <p class="mut" style="font-size:12.5px;margin:8px 0 0">${esc(p.hinweis)} Abflug: ${p.abflug.map(esc).join(", ")}${k.typ === "hopping" ? ` · Startdaten im Abstand von ${p.schritt_tage} Tagen` : ""} (<a href="#/einstellungen">ändern</a>).</p>`;
@@ -507,7 +521,7 @@ const WT = ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"];
 async function reiseKalender(T, r){
   T.innerHTML = '<p class="lade">Lade …</p>';
   const nr = ANSICHT, m = await api(`reisen/${r.id}/matrix`); pruefe(nr);
-  if (r.typ !== "return"){ T.innerHTML = '<p class="leer">Der Preiskalender gibt es nur für Hin- und Rückflug-Reisen.</p>'; return; }
+  if (r.typ === "hopping"){ T.innerHTML = '<p class="leer">Den Preiskalender gibt es nur für Hin-/Rückflug- und Gabelflug-Reisen.</p>'; return; }
   if (!m.length){ T.innerHTML = '<p class="leer">Noch keine Preise für die aktuelle Konfiguration dieser Reise.</p>'; return; }
   const abs = [...new Set(m.map(x => x.orig))].sort(), ziele = [...new Set(m.map(x => x.dest))].sort();
   if (!abs.includes(KF.ab)) KF.ab = "";
