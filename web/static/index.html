@@ -100,7 +100,7 @@ const alterH = iso => iso ? (Date.now() - new Date(iso).getTime()) / 36e5 : null
 const alterTxt = iso => { const h = alterH(iso); if(h == null) return ""; if(h < 1) return "gerade eben"; if(h < 36) return "vor " + Math.round(h) + " h"; return "vor " + Math.round(h / 24) + " Tagen"; };
 const WT = ["So","Mo","Di","Mi","Do","Fr","Sa"];
 const wt = iso => new Date(iso + "T12:00:00").getDay();
-let hFilter = "", rTab = "routen", kRoute = "";
+let hFilter = "", rTab = "routen", kAb = "", kZiel = "";
 let modus = "abs";
 try{ modus = localStorage.getItem("preismodus") || "abs"; }catch(e){}
 
@@ -187,21 +187,27 @@ function vReise(i){
 }
 
 function kalender(k, i){
-  const routen = [...new Set(k.varianten.map(v => v.o + "→" + v.d))].sort();
-  if(kRoute && !routen.includes(kRoute)) kRoute = "";
+  const abs = [...new Set(k.varianten.map(v => v.o))].sort(), ziele = [...new Set(k.varianten.map(v => v.d))].sort();
+  if(!abs.includes(kAb)) kAb = "";
+  if(!ziele.includes(kZiel)) kZiel = "";
+  const eineRoute = !!(kAb && kZiel);
   const z = {};
-  k.varianten.filter(v => !kRoute || v.o + "→" + v.d === kRoute).forEach(v => { const key = v.dep + "|" + v.n; if(!z[key] || v.p < z[key].p) z[key] = v; });
+  k.varianten.filter(v => (!kAb || v.o === kAb) && (!kZiel || v.d === kZiel)).forEach(v => { const key = v.dep + "|" + v.n; if(!z[key] || v.p < z[key].p) z[key] = v; });
   const w = Object.values(z);
+  const chips = (label, varName, wert, liste) => '<div class="chips"><span class="s" style="align-self:center;min-width:44px">' + label + '</span>' +
+    '<button class="chip' + (wert ? "" : " on") + '" onclick="' + varName + '=\'\';vReise(' + i + ')">Alle</button>' +
+    liste.map(x => '<button class="chip' + (wert === x ? " on" : "") + '" onclick="' + varName + '=\'' + x + '\';vReise(' + i + ')">' + esc(x) + "</button>").join("") + "</div>";
+  const filter = chips("Ab", "kAb", kAb, abs) + chips("Ziel", "kZiel", kZiel, ziele);
+  if(!w.length) return filter + '<p class="leer">Keine Varianten für diese Auswahl.</p>';
   const min = Math.min(...w.map(v => v.p)), max = Math.max(...w.map(v => v.p));
   const farbe = p => { const t = max === min ? 0 : (p - min) / (max - min); return "hsl(" + (130 - t * 125) + ",62%," + (78 - t * 8) + "%)"; };
   const deps = [...new Set(w.map(v => v.dep))].sort(), ns = [...new Set(w.map(v => v.n))].sort((a,b) => a - b);
   const url = v => suchUrl(v.o, v.d, v.dep, v.ret);
-  return '<div class="chips"><button class="chip' + (kRoute ? "" : " on") + '" onclick="kRoute=\'\';vReise(' + i + ')">Alle Routen</button>' +
-    routen.map(r => '<button class="chip' + (kRoute === r ? " on" : "") + '" onclick="kRoute=\'' + r + '\';vReise(' + i + ')">' + esc(r) + "</button>").join("") + "</div>" +
+  return filter +
     '<div class="kalwrap"><table class="kal"><tr><th class="l">Abflug</th>' + ns.map(n => "<th>" + n + " N.</th>").join("") + "</tr>" +
     deps.map(d => '<tr><th class="l">' + WT[wt(d)] + " " + fd(d) + "</th>" + ns.map(n => { const v = z[d + "|" + n];
       return v ? '<td style="background:' + farbe(v.p) + '" onclick="window.open(\'' + esc(url(v)) + '\',\'_blank\')">' + Number(v.p).toLocaleString("de-DE") + (v.g ? "✓" : "") +
-        (kRoute ? "" : "<small>" + esc(v.o) + "→" + esc(v.d) + "</small>") + "</td>" : '<td class="x"></td>'; }).join("") + "</tr>").join("") +
+        (eineRoute ? "" : "<small>" + esc(v.o) + "→" + esc(v.d) + "</small>") + "</td>" : '<td class="x"></td>'; }).join("") + "</tr>").join("") +
     "</table></div><p class=\"hinweis\">Preise in €, grün = günstig, rot = teuer (" + eur(min) + " – " + eur(max) + "). ✓ = geprüft. Antippen öffnet die Suche.</p>";
 }
 

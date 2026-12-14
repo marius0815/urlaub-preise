@@ -502,26 +502,30 @@ function zeitleiste(k, p){
   return s + (p.paare.length > 40 ? `<p class="mut" style="font-size:12px">… und ${p.paare.length - 40} weitere</p>` : "");
 }
 
-const KF = {route: "", tage: [0, 1, 2, 3, 4, 5, 6]};
+const KF = {ab: "", ziel: "", tage: [0, 1, 2, 3, 4, 5, 6]};
 const WT = ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"];
 async function reiseKalender(T, r){
   T.innerHTML = '<p class="lade">Lade …</p>';
   const nr = ANSICHT, m = await api(`reisen/${r.id}/matrix`); pruefe(nr);
   if (r.typ !== "return"){ T.innerHTML = '<p class="leer">Der Preiskalender gibt es nur für Hin- und Rückflug-Reisen.</p>'; return; }
   if (!m.length){ T.innerHTML = '<p class="leer">Noch keine Preise für die aktuelle Konfiguration dieser Reise.</p>'; return; }
-  const routen = [...new Set(m.map(x => x.route))].sort();
-  if (KF.route && !routen.includes(KF.route)) KF.route = "";
+  const abs = [...new Set(m.map(x => x.orig))].sort(), ziele = [...new Set(m.map(x => x.dest))].sort();
+  if (!abs.includes(KF.ab)) KF.ab = "";
+  if (!ziele.includes(KF.ziel)) KF.ziel = "";
+  const auswahl = (id, wert, liste, alle) => `<select id="${id}"><option value="">${alle}</option>${liste.map(x => `<option ${wert === x ? "selected" : ""} value="${esc(x)}">${esc(x)}</option>`).join("")}</select>`;
   T.innerHTML = `<div class="zeile" style="margin-bottom:10px;align-items:flex-end">
-      <label class="feld" style="flex:0 0 220px"><span>Route</span><select id="k-route"><option value="">alle Routen (jeweils günstigste)</option>${routen.map(x => `<option ${KF.route === x ? "selected" : ""} value="${esc(x)}">${esc(x.replace("->", " → "))}</option>`).join("")}</select></label>
+      <label class="feld" style="flex:0 0 160px"><span>Abflughafen</span>${auswahl("k-ab", KF.ab, abs, "alle Abflughäfen")}</label>
+      <label class="feld" style="flex:0 0 160px"><span>Zielflughafen</span>${auswahl("k-ziel", KF.ziel, ziele, "alle Ziele")}</label>
       <div class="feld"><span>Abflug an</span><div class="zeile" style="gap:4px">${[1, 2, 3, 4, 5, 6, 0].map(t => `<label class="chip-cb"><input type="checkbox" data-wt="${t}" ${KF.tage.includes(t) ? "checked" : ""}> ${WT[t]}</label>`).join("")}</div></div>
     </div><div id="k-inhalt"></div>`;
-  const neu = () => { KF.route = $("#k-route").value; KF.tage = [...T.querySelectorAll("[data-wt]")].filter(c => c.checked).map(c => +c.dataset.wt); kalenderZeichnen(r, m); };
-  $("#k-route").onchange = neu; T.querySelectorAll("[data-wt]").forEach(c => c.onchange = neu);
+  const neu = () => { KF.ab = $("#k-ab").value; KF.ziel = $("#k-ziel").value; KF.tage = [...T.querySelectorAll("[data-wt]")].filter(c => c.checked).map(c => +c.dataset.wt); kalenderZeichnen(r, m); };
+  $("#k-ab").onchange = neu; $("#k-ziel").onchange = neu; T.querySelectorAll("[data-wt]").forEach(c => c.onchange = neu);
   kalenderZeichnen(r, m);
 }
 function kalenderZeichnen(r, m){
   const wt = iso => new Date(iso + "T12:00:00").getDay();
-  const z = m.filter(x => (!KF.route || x.route === KF.route) && KF.tage.includes(wt(x.dep)));
+  const z = m.filter(x => (!KF.ab || x.orig === KF.ab) && (!KF.ziel || x.dest === KF.ziel) && KF.tage.includes(wt(x.dep)));
+  const eineRoute = !!(KF.ab && KF.ziel);
   const zelle = {};  // dep|naechte -> guenstigste Variante
   z.forEach(x => { const k = x.dep + "|" + x.naechte; if (!zelle[k] || x.preis < zelle[k].preis) zelle[k] = x; });
   const werte = Object.values(zelle);
@@ -531,11 +535,11 @@ function kalenderZeichnen(r, m){
   const deps = [...new Set(werte.map(x => x.dep))].sort(), naechte = [...new Set(werte.map(x => x.naechte))].sort((a, b) => a - b);
   const link = x => x.url;
   const top = [...werte].sort((a, b) => a.preis - b.preis).slice(0, 10);
-  $("#k-inhalt").innerHTML = `<p class="mut">Jeder Abflugtag × jede Reisedauer, ${KF.route ? "für diese Route" : "jeweils die günstigste Route"}. Grün = günstig, rot = teuer (${eur(min)} – ${eur(max)}). ✓ = im Detail geprüft (Flugdauer, Umstiege); ohne ✓ = Preis aus dem Google-Datumsraster. Klick öffnet die Suche.</p>
+  $("#k-inhalt").innerHTML = `<p class="mut">Jeder Abflugtag × jede Reisedauer, ${eineRoute ? "für diese Route" : "jeweils die günstigste passende Route"}. Grün = günstig, rot = teuer (${eur(min)} – ${eur(max)}). ✓ = im Detail geprüft (Flugdauer, Umstiege); ohne ✓ = Preis aus dem Google-Datumsraster. Klick öffnet die Suche.</p>
     <div class="tabelle-wrap"><table class="heat"><thead><tr><th>Abflug</th>${naechte.map(n => `<th>${n} N.</th>`).join("")}</tr></thead><tbody>` +
     deps.map(d => `<tr><th style="text-align:left;white-space:nowrap">${WT[wt(d)]} ${fdl(d)}</th>${naechte.map(n => {
       const c = zelle[d + "|" + n];
-      return c ? `<td class="w" style="background:${farbe(c.preis)};cursor:pointer;white-space:nowrap" title="${esc(c.orig + " → " + c.dest)} · ${fd(c.dep)}–${fd(c.ret)}${c.airline ? " · " + esc(c.airline) : ""} · Stand ${fzeit(c.abgefragt)}" onclick="window.open('${esc(link(c))}','_blank','noopener')">${eur(c.preis)}${c.geprueft ? " ✓" : ""}${KF.route ? "" : `<br><span style="font-size:10.5px;opacity:.75">${esc(c.orig)}→${esc(c.dest)}</span>`}</td>` : "<td></td>";
+      return c ? `<td class="w" style="background:${farbe(c.preis)};cursor:pointer;white-space:nowrap" title="${esc(c.orig + " → " + c.dest)} · ${fd(c.dep)}–${fd(c.ret)}${c.airline ? " · " + esc(c.airline) : ""} · Stand ${fzeit(c.abgefragt)}" onclick="window.open('${esc(link(c))}','_blank','noopener')">${eur(c.preis)}${c.geprueft ? " ✓" : ""}${eineRoute ? "" : `<br><span style="font-size:10.5px;opacity:.75">${esc(c.orig)}→${esc(c.dest)}</span>`}</td>` : "<td></td>";
     }).join("")}</tr>`).join("") + `</tbody></table></div>
     <h3>Günstigste Varianten</h3><div class="tabelle-wrap"><table><thead><tr><th>Route</th><th>Hin – Rück</th><th class="r">Nächte</th><th class="r">Preis</th><th class="r">Δ Schwelle</th><th>Hinflug</th><th>Rückflug</th><th>Airline</th><th>Stand</th><th></th></tr></thead><tbody>` +
     top.map(a => `<tr><td>${route(a.orig, a.dest)}</td><td>${WT[wt(a.dep)]} ${fd(a.dep)} – ${WT[wt(a.ret)]} ${fd(a.ret)}</td><td class="r">${a.naechte}</td><td class="r preis ${a.unter ? "gut" : ""}">${eur(a.preis)}${a.geprueft ? " ✓" : ""}</td><td class="r">${abstand(a.preis, r.schwelle_eur)}</td>
