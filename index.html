@@ -86,6 +86,15 @@ const eur = p => Number(p).toLocaleString("de-DE") + " €";
 const fd = iso => iso ? iso.slice(8,10) + "." + iso.slice(5,7) + "." : "";
 const fdLang = iso => iso.slice(8,10) + "." + iso.slice(5,7) + "." + iso.slice(0,4);
 const fdau = mi => mi == null ? "" : Math.floor(mi/60) + "h" + String(mi%60).padStart(2,"0");
+// Google-Flights-Suchlink mit Route und Daten (gleicher tfs-Bauplan wie flugpreise.search_url)
+const TFS_TPL = "CBwQAhoeEgoyMDI2LTA4LTA4agcIARIDRlJBcgcIARIDTUJBGh4SCjIwMjYtMDgtMjJqBwgBEgNNQkFyBwgBEgNGUkFAAUgBcAGCAQsI____________AZgBAQ";
+function suchUrl(o, d, dep, ret){
+  const b = [...atob(TFS_TPL.replace(/-/g, "+").replace(/_/g, "/") + "==")].map(c => c.charCodeAt(0));
+  const put = (pos, s) => [...s].forEach((c, j) => b[pos + j] = c.charCodeAt(0));
+  put(8, dep); put(24, o); put(33, d); put(40, ret); put(56, d); put(65, o);
+  return "https://www.google.com/travel/flights/search?tfs=" +
+    btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
 const umst = u => u === 0 ? '<span class="direkt">direkt</span>' : (u == null ? "?" : u + " Stopp" + (u > 1 ? "s" : ""));
 const alterH = iso => iso ? (Date.now() - new Date(iso).getTime()) / 36e5 : null;
 const alterTxt = iso => { const h = alterH(iso); if(h == null) return ""; if(h < 1) return "gerade eben"; if(h < 36) return "vor " + Math.round(h) + " h"; return "vor " + Math.round(h / 24) + " Tagen"; };
@@ -186,8 +195,7 @@ function kalender(k, i){
   const min = Math.min(...w.map(v => v.p)), max = Math.max(...w.map(v => v.p));
   const farbe = p => { const t = max === min ? 0 : (p - min) / (max - min); return "hsl(" + (130 - t * 125) + ",62%," + (78 - t * 8) + "%)"; };
   const deps = [...new Set(w.map(v => v.dep))].sort(), ns = [...new Set(w.map(v => v.n))].sort((a,b) => a - b);
-  const url = v => (k.routen.find(r => r.orig === v.o && r.dest === v.d && r.dep === v.dep && r.ret === v.ret) || {}).url ||
-    "https://www.google.com/travel/flights?q=" + encodeURIComponent("Flüge " + v.o + " nach " + v.d + " " + v.dep + " bis " + v.ret);
+  const url = v => suchUrl(v.o, v.d, v.dep, v.ret);
   return '<div class="chips"><button class="chip' + (kRoute ? "" : " on") + '" onclick="kRoute=\'\';vReise(' + i + ')">Alle Routen</button>' +
     routen.map(r => '<button class="chip' + (kRoute === r ? " on" : "") + '" onclick="kRoute=\'' + r + '\';vReise(' + i + ')">' + esc(r) + "</button>").join("") + "</div>" +
     '<div class="kalwrap"><table class="kal"><tr><th class="l">Abflug</th>' + ns.map(n => "<th>" + n + " N.</th>").join("") + "</tr>" +
