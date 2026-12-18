@@ -229,6 +229,20 @@ _POS = {"dep_date": 8, "out_orig": 24, "out_dest": 33,
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 
+
+def starte_browser(p, sichtbar=False):
+    """Chromium starten. Seit 12/2026 liefert Google Flights dem alten Headless-Modus
+    (headless-shell) und erkennbar automatisierten Browsern nur noch leere Seiten. Daher:
+    neuer Headless-Modus (channel 'chromium') ohne das Automatisierungs-Merkmal."""
+    return p.chromium.launch(headless=not sichtbar, channel="chromium",
+                             args=["--disable-blink-features=AutomationControlled"])
+
+
+def ua_fuer(browser):
+    """User-Agent passend zur echten Browser-Version (ohne 'HeadlessChrome')."""
+    haupt = browser.version.split(".")[0]
+    return UA.replace("126.0.0.0", f"{haupt}.0.0.0")
+
 # Soft-Deadline pro Reise: bricht kontrolliert ab, BEVOR die Windows-Aufgabe
 # den Lauf nach 30 Min hart killt. So werden Teilergebnis, Marker-Ersetzung und State
 # noch sauber geschrieben (statt mitten im Lauf verloren zu gehen).
@@ -528,13 +542,23 @@ def dur_to_min(text):
 
 
 def handle_consent(page):
-    if "consent" in page.url or page.locator("text=Bevor Sie fortfahren").count() > 0:
-        for label in ["Alle ablehnen", "Reject all", "Alle akzeptieren", "Accept all"]:
-            btn = page.get_by_role("button", name=label)
-            if btn.count() > 0:
-                btn.first.click()
-                page.wait_for_timeout(2500)
-                return True
+    """Google-Cookie-Einwilligung ablehnen. Die Seite (consent.google.com, 'Bevor du zu Google
+    weitergehst') laedt teils langsam - daher auf den Knopf warten statt nur einmal zu zaehlen."""
+    if "consent." not in page.url and page.locator("text=/Bevor (Sie fortfahren|du zu Google)/").count() == 0:
+        return False
+    for label in ["Alle ablehnen", "Reject all", "Alle akzeptieren", "Accept all"]:
+        btn = page.get_by_role("button", name=label).first
+        try:
+            btn.wait_for(state="attached", timeout=15000 if label == "Alle ablehnen" else 2000)
+        except Exception:
+            continue
+        try:
+            btn.click(timeout=10000)
+            page.wait_for_url(lambda u: "consent." not in u, timeout=20000)
+        except Exception:
+            pass
+        page.wait_for_timeout(2000)
+        return True
     return False
 
 
@@ -862,6 +886,8 @@ def suche_link(typ, orig, dest, dep, ret):
     if typ == "gabel" and "-" in dest:
         hin, rueck = dest.split("-", 1)
         return search_url_kette([(orig, hin, dep), (rueck, orig, ret)])
+    if typ == "oneway":
+        return search_url_oneway(orig, dest, dep)
     return search_url(orig, dest, dep, ret)
 
 
@@ -1026,9 +1052,24 @@ def main():
     t_lauf = time.time()
     gesamt_abfragen = 0
 
+    # Notbremse: haengt Playwright/Chromium (kein Timeout greift), beendet sich der Prozess
+    # spaetestens 20 Min nach dem Zeitbudget. Sonst haelt er die Sperre (lauf.lock) stundenlang.
+    import threading
+    harte_grenze = budget_s * (len(konst) if (args.alle or args.reise) else 1) + 20 * 60
+
+    def _notbremse():
+        try:
+            append_log(log_path, f"{zeit()} | - | Status: ABGEBROCHEN | Lauf hing laenger als "
+                                 f"{harte_grenze // 60} Min und wurde beendet.")
+        finally:
+            os._exit(3)
+    wachhund = threading.Timer(harte_grenze, _notbremse)
+    wachhund.daemon = True
+    wachhund.start()
+
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=not args.sichtbar)
-        ctx = browser.new_context(user_agent=UA, locale="de-DE", timezone_id="Europe/Berlin",
+        browser = starte_browser(p, sichtbar=args.sichtbar)
+        ctx = browser.new_context(user_agent=ua_fuer(browser), locale="de-DE", timezone_id="Europe/Berlin",
                                   viewport={"width": 1366, "height": 900})
         page = ctx.new_page()
 
@@ -1095,6 +1136,52 @@ def main():
                         resume[name] = start + verarbeitet
                     else:
                         resume.pop(name, None)
+                elif k["typ"] == "oneway":
+                    # Nur Hinflug: Reisefenster = moegliche Abflugtage. Je Route eine Preisgrafik
+                    # (ca. 60 Tage auf einmal), danach Detailpruefung der guenstigsten Tage.
+                    erster = max(von, dt.date.today() + dt.timedelta(days=1))
+                    tage = {(erster + dt.timedelta(days=i)).isoformat() for i in range((bis - erster).days + 1)}
+                    n_top = einst.get("pruefen_top", 6)
+                    for orig in abflug:
+                        for dest in [x for z in ziele for x in z.split("/")]:
+                            start = erster
+                            while start <= bis:
+                                if time.time() > deadline:
+                                    abgebrochen = True
+                                    break
+                                abfragen += 1
+                                gesamt_abfragen += 1
+                                g = query_preisgrafik(page, orig, dest, start.isoformat())
+                                if g is None:
+                                    page.wait_for_timeout(6000)
+                                    gesamt_abfragen += 1
+                                    g = query_preisgrafik(page, orig, dest, start.isoformat())
+                                if g is None:
+                                    blockiert += 1
+                                else:
+                                    zellen.extend((orig, dest, d, d, p) for d, p in g.items() if d in tage)
+                                start += dt.timedelta(days=50)
+                    gueltige = len(zellen)
+                    db.speichere_raster(lauf_id, k.get("id"), zellen)
+                    erfolge = 0
+                    for orig, dest, dep, _, _ in _kandidaten(zellen, n_top):
+                        if erfolge >= n_top + len({(z[0], z[1]) for z in zellen}) or time.time() > deadline:
+                            break
+                        gesamt_abfragen += 1
+                        angebote = query_leg(page, orig, dest, dep)
+                        if angebote is None:
+                            blockiert += 1
+                            continue
+                        ok = [a for a in angebote if a["dauer_hin_min"] <= maxdauer_min]
+                        if ok:
+                            a = ok[0]
+                            erfolge += 1
+                            funde.append({"orig": orig, "dest": dest, "dep": dep, "ret": dep, "preis": a["preis"],
+                                          "dauer_hin_min": a["dauer_hin_min"], "dauer_rueck_min": None,
+                                          "umstiege_hin": a["umstiege"], "umstiege_rueck": None,
+                                          "airline": a["airline"], "reisetage": 0,
+                                          "url": search_url_oneway(orig, dest, dep)})
+                    hinweis = f"{len(tage)} Abflugtage, {gueltige} mit Preis, {len(funde)} geprueft"
                 elif k["typ"] == "gabel":
                     nmin, nmax = k.get("naechte", [7, 7])
                     var = varianten(von, bis, nmin, nmax)

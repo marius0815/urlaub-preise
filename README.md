@@ -89,6 +89,11 @@ Start: Doppelklick auf **`desktop_starten.bat`** – öffnet http://localhost:81
 Es läuft immer nur ein Abfrage-Lauf gleichzeitig (`lauf.lock`). Hopping-Reisen werden wie
 bisher mit gestuften Startdaten (`schritt_tage`) abgefragt.
 
+**Nur Hinflug (One-Way):** Das Reisefenster sind die möglichen Abflugtage, Nächte entfallen
+(gespeichert als 0/0, Angebote mit `ret = dep`). Je Route eine Google-**Preisgrafik** (Preise
+aller Abflugtage, ca. 60 Tage je Abfrage) → `raster`; die günstigsten Tage werden als
+One-Way-Suche im Detail geprüft (Flugdauer, Umstiege, Airline).
+
 **Gabelflug (Open Jaw):** Hinflug zu einem Ort (z. B. `BKK`), Rückflug von einem anderen Ort
 (z. B. `HAN/DAD/SGN`) zurück zum Abflughafen; der Weg dazwischen wird nicht geplant. Gespeichert
 als `ziele = [Hinziel(e), Rückort(e)]`, die Route heißt `HIN-RUECK` (z. B. `FRA->BKK-SGN`).

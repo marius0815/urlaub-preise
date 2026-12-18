@@ -226,7 +226,7 @@ function zeichneListe(aktId){
       <span class="griff" title="Ziehen zum Sortieren">⠿</span>
       <input type="checkbox" ${RL.auswahl.has(r.id) ? "checked" : ""} onclick="event.stopPropagation();RL.auswahl[this.checked?'add':'delete'](${r.id});zeichneListe('${aktId || ""}')">
       <div class="mitte" onclick="location.hash='#/reisen/${r.id}'"><div class="titel"><span class="punkt ${art}"></span>${esc(r.name)}</div>
-      <div class="sub">${esc(r.ziele.join(", "))} · ${fd(r.von)}–${fd(r.bis)} · ${r.naechte_min}–${r.naechte_max} N.</div></div>
+      <div class="sub">${esc(r.ziele.join(", "))} · ${fd(r.von)}–${fd(r.bis)} · ${r.typ === "oneway" ? "nur Hinflug" : r.naechte_min + "–" + r.naechte_max + " N."}</div></div>
       <div style="text-align:right" onclick="location.hash='#/reisen/${r.id}'"><div class="preis">${r.bestpreis != null ? eur(r.bestpreis) : ""}</div>${r.schwelle_eur != null && r.bestpreis != null ? `<div style="font-size:11.5px">${abstand(r.bestpreis, r.schwelle_eur)}</div>` : ""}</div></div>`;
   }).join("") || '<p class="leer">Keine Treffer.</p>';
   const fokus = document.activeElement && document.activeElement.id === "l-suche";
@@ -276,7 +276,7 @@ function reiseDetail(D, d, tab){
   const fenster = r.bis < heute() ? '<span class="marke-s warn">Fenster vorbei</span>' : r.von <= heute() ? '<span class="marke-s akzent">Fenster läuft</span>' : "";
   let h = `<div class="kopf" style="margin-bottom:10px"><div><h1>${esc(r.name)}</h1><div class="unter">
       ${r.aktiv ? '<span class="marke-s gut">aktiv</span>' : '<span class="marke-s">inaktiv</span>'} ${fenster}
-      ${r.typ === "hopping" ? '<span class="marke-s akzent">Hopping</span>' : r.typ === "gabel" ? '<span class="marke-s akzent">Gabelflug</span>' : ""} ·
+      ${r.typ === "hopping" ? '<span class="marke-s akzent">Hopping</span>' : r.typ === "gabel" ? '<span class="marke-s akzent">Gabelflug</span>' : r.typ === "oneway" ? '<span class="marke-s akzent">Nur Hinflug</span>' : ""} ·
       ${r.typ === "gabel" ? `Hin nach <b>${esc(r.ziele[0] || "")}</b>, zurück ab <b>${esc(r.ziele[1] || "")}</b>` : r.ziele.map(z => `<b${ortTitel(z)}>${esc(z)}</b>${flughafenName(z) ? ' <span class="mut">' + esc(flughafenName(z)) + "</span>" : ""}`).join(", ")}</div></div>
     <div class="rechts"><button class="btn" onclick="reiseAktiv(${r.id}, ${!r.aktiv})">${r.aktiv ? "Deaktivieren" : "Aktivieren"}</button>
       <button class="btn" onclick="reiseAbfragen('${esc(r.name).replace(/'/g, "\\'")}', ${r.aktiv})">Jetzt abfragen</button>
@@ -295,7 +295,7 @@ function reiseDetail(D, d, tab){
     <div class="raster r4">
       <div class="karte kpi"><div class="titel">Bestpreis</div><div class="zahl">${b ? eur(b.preis) : "–"}</div><div class="mut">${b ? `${esc(b.orig)} → ${esc(b.dest)} · ${fd(b.dep)}–${fd(b.ret)}` : "noch keine Preise"}</div></div>
       <div class="karte kpi"><div class="titel">Schwelle</div><div class="zahl">${eur(r.schwelle_eur)}</div><div>${b ? abstand(b.preis, r.schwelle_eur) : ""}</div></div>
-      <div class="karte kpi"><div class="titel">Reisefenster</div><div class="zahl" style="font-size:18px">${fdl(r.von)} – ${fdl(r.bis)}</div><div class="mut">${tageZw(r.von, r.bis)} Nächte Fenster · ${r.naechte_min}–${r.naechte_max} Nächte Reise</div></div>
+      <div class="karte kpi"><div class="titel">Reisefenster</div><div class="zahl" style="font-size:18px">${fdl(r.von)} – ${fdl(r.bis)}</div><div class="mut">${r.typ === "oneway" ? `${tageZw(r.von, r.bis) + 1} mögliche Abflugtage · nur Hinflug` : `${tageZw(r.von, r.bis)} Nächte Fenster · ${r.naechte_min}–${r.naechte_max} Nächte Reise`}</div></div>
       <div class="karte kpi"><div class="titel">Varianten</div><div class="zahl" style="font-size:18px">${pr.kombinationen || 0}</div><div class="mut">${pr.suchen || 0} Abfragen · ca. ${Math.round((pr.dauer_s || 0) / 60)} Min. je Lauf</div></div>
     </div>
     <div class="karte" style="margin-top:14px"><h2>Preisverlauf <span class="mut" style="font-weight:400">(Tagesbestpreis je Route)</span></h2><div id="r-chart"><p class="lade">Lade …</p></div></div>
@@ -312,10 +312,10 @@ function serienJeRoute(v){
 
 function routenTabelle(routen, schwelle, mitReise){
   return `<div class="tabelle-wrap"><table><thead><tr>${mitReise ? "<th>Reise</th>" : ""}<th>Route</th><th>Hin – Rück</th><th class="r">Nächte</th><th class="r">Preis</th><th class="r">Δ Schwelle</th><th>Hinflug</th><th>Rückflug</th><th>Airline</th><th>Stand</th><th></th></tr></thead><tbody>` +
-    (routen.map(a => `<tr>${mitReise ? `<td>${esc(a.reise)}</td>` : ""}<td>${route(a.orig, a.dest)}</td><td>${fd(a.dep)} – ${fd(a.ret)}</td><td class="r">${a.reisetage}</td>
+    (routen.map(a => `<tr>${mitReise ? `<td>${esc(a.reise)}</td>` : ""}<td>${route(a.orig, a.dest)}</td><td>${a.dep === a.ret ? fd(a.dep) + " (nur Hin)" : fd(a.dep) + " – " + fd(a.ret)}</td><td class="r">${a.dep === a.ret ? "–" : a.reisetage}</td>
       <td class="r preis ${a.unter ? "gut" : ""}">${eur(a.preis)}</td><td class="r">${abstand(a.preis, a.schwelle != null ? a.schwelle : schwelle)}</td>
       <td>${a.etappen ? a.etappen.map(e => `${esc(e.von)}→${esc(e.nach)} ${fd(e.datum)} ${eur(e.preis)}`).join("<br>") : fdauer(a.dauer_hin_min) + " · " + stopps(a.umstiege_hin)}</td>
-      <td>${a.etappen ? "" : fdauer(a.dauer_rueck_min) + " · " + stopps(a.umstiege_rueck)}</td>
+      <td>${a.etappen || a.dauer_rueck_min == null ? "" : fdauer(a.dauer_rueck_min) + " · " + stopps(a.umstiege_rueck)}</td>
       <td class="mut">${esc(a.airline)}</td><td class="${alterH(a.abgefragt) > 36 ? "preis schlecht" : "mut"}" style="font-weight:400">${alterText(alterH(a.abgefragt))}</td>
       <td>${a.url ? `<a href="${esc(a.url)}" target="_blank" rel="noopener">Google ↗</a>` : ""}</td></tr>`).join("") ||
       `<tr><td colspan="${mitReise ? 11 : 10}" class="leer">Noch keine Preise.</td></tr>`) + `</tbody></table></div>`;
@@ -389,20 +389,20 @@ async function reiseEditor(el, r){
       <div class="karte">
         <div class="zeile"><label class="feld" style="flex:2"><span>Name</span><input id="f-name" value="${esc(E.name)}" placeholder="z. B. Thailand Ostern"></label>
           <label class="feld" style="flex:0 0 auto;flex-direction:row;align-items:center;gap:8px;margin-top:18px"><input type="checkbox" id="f-aktiv" ${E.aktiv ? "checked" : ""}> aktiv</label></div>
-        <div class="feld"><span>Art der Reise</span><div class="seg" id="f-typ"><button type="button" data-v="return">Hin und zurück</button><button type="button" data-v="gabel">Gabelflug</button><button type="button" data-v="hopping">Hopping (Rundreise)</button></div>
+        <div class="feld"><span>Art der Reise</span><div class="seg" id="f-typ"><button type="button" data-v="return">Hin und zurück</button><button type="button" data-v="oneway">Nur Hinflug</button><button type="button" data-v="gabel">Gabelflug</button><button type="button" data-v="hopping">Hopping (Rundreise)</button></div>
           <span class="hilfe" id="typ-hilfe"></span></div>
         <div class="feld" id="f-ziele-feld"><span id="ziele-label">Ziele</span><div id="f-ziele"></div><span class="hilfe" id="ziele-hilfe"></span></div>
         <div id="f-gabel" style="display:none"><div class="zeile" style="align-items:flex-start"><div class="feld"><span>Hinflug nach</span><div id="f-hin"></div></div>
           <div class="feld"><span>Rückflug ab</span><div id="f-rueck"></div></div></div>
           <span class="hilfe" style="display:block;margin:-6px 0 12px">Mehrere Flughäfen je Feld möglich – jeder wird abgefragt, z. B. Rückflug ab HAN, DAD oder SGN. Der Weg dazwischen wird nicht geplant.</span></div>
-        <div class="zeile"><label class="feld"><span>Reisefenster von</span><input type="date" id="f-von" value="${E.von}"></label>
+        <div class="zeile"><label class="feld"><span id="von-label">Reisefenster von</span><input type="date" id="f-von" value="${E.von}"></label>
           <label class="feld"><span>bis</span><input type="date" id="f-bis" value="${E.bis}"></label></div>
         <div class="chips" style="margin:-4px 0 12px">
           <button type="button" class="chip" data-schieb="-7">← 1 Woche</button><button type="button" class="chip" data-schieb="7">1 Woche →</button>
           <button type="button" class="chip" data-schieb="-30">← 1 Monat</button><button type="button" class="chip" data-schieb="30">1 Monat →</button></div>
-        <div class="zeile"><label class="feld"><span>Nächte min.</span><input type="number" min="1" id="f-nmin" value="${E.naechte_min}"></label>
-          <label class="feld"><span>Nächte max.</span><input type="number" min="1" id="f-nmax" value="${E.naechte_max}"></label></div>
-        <div class="chips" style="margin:-4px 0 12px">${[[7, 7], [10, 14], [14, 14], [14, 21], [21, 21]].map(([a, b]) => `<button type="button" class="chip" data-n="${a},${b}">${a === b ? a : a + "–" + b} Nächte</button>`).join("")}</div>
+        <div id="f-naechte"><div class="zeile"><label class="feld"><span>Nächte min.</span><input type="number" min="1" id="f-nmin" value="${E.naechte_min || 10}"></label>
+          <label class="feld"><span>Nächte max.</span><input type="number" min="1" id="f-nmax" value="${E.naechte_max || 14}"></label></div>
+        <div class="chips" style="margin:-4px 0 12px">${[[7, 7], [10, 14], [14, 14], [14, 21], [21, 21]].map(([a, b]) => `<button type="button" class="chip" data-n="${a},${b}">${a === b ? a : a + "–" + b} Nächte</button>`).join("")}</div></div>
         <div class="zeile"><label class="feld"><span>Schwelle (€ pro Person)</span><input type="number" min="0" step="10" id="f-schwelle" value="${E.schwelle_eur ?? ""}" placeholder="optional"></label>
           <label class="feld"><span>Max. Flugdauer je Richtung (h)</span><input type="number" min="1" step="0.5" id="f-maxdauer" value="${E.max_flugdauer_h ?? ""}" placeholder="ohne Begrenzung"></label>
           <label class="feld"><span>Personen</span><input type="number" min="1" id="f-personen" value="${E.personen || 1}"></label></div>
@@ -422,8 +422,12 @@ async function reiseEditor(el, r){
     $$("#f-typ button", el).forEach(b => b.classList.toggle("an", b.dataset.v === t));
     $("#f-ziele-feld", el).style.display = t === "gabel" ? "none" : "";
     $("#f-gabel", el).style.display = t === "gabel" ? "" : "none";
+    $("#f-naechte", el).style.display = t === "oneway" ? "none" : "";
+    $("#von-label", el).textContent = t === "oneway" ? "Abflug frühestens" : "Reisefenster von";
     $("#typ-hilfe", el).textContent = t === "hopping"
       ? "Rundreise: Abflughafen → Station 1 → Station 2 → … → zurück. Je Station ein Mindestaufenthalt in Stunden."
+      : t === "oneway"
+      ? "Nur Hinflug (One-Way). Jeder Tag im Fenster ist ein möglicher Abflugtag; der günstigste Preis je Route wird gemerkt."
       : t === "gabel"
       ? "Hinflug zu einem Ort, Rückflug von einem anderen Ort zurück zum Abflughafen (Open Jaw). Geprüft werden Einzelflüge und Multi-City-Ticket."
       : "Hin- und Rückflug zum selben Ziel. Jedes Ziel wird separat abgefragt, der günstigste Preis je Route gemerkt.";
@@ -465,7 +469,7 @@ async function reiseEditor(el, r){
     else if (k.bis < k.von) warn.push("Das Reisefenster endet vor seinem Beginn.");
     else if (k.bis < heute()) warn.push("Das Reisefenster liegt in der Vergangenheit.");
     if (k.naechte_min && k.naechte_max && k.naechte_max < k.naechte_min) warn.push("Nächte max. ist kleiner als min.");
-    if (k.von && k.bis && k.typ !== "hopping" && k.naechte_min > tageZw(k.von, k.bis))
+    if (k.von && k.bis && !["hopping", "oneway"].includes(k.typ) && k.naechte_min > tageZw(k.von, k.bis))
       warn.push(`Mindestens ${k.naechte_min} Nächte passen nicht ins Fenster (${tageZw(k.von, k.bis)} Nächte) – es würde nichts abgefragt.`);
     if (warn.length){ V.innerHTML = warn.map(w => `<div class="hinweis warn">${esc(w)}</div>`).join(""); return; }
     let p;
@@ -473,8 +477,8 @@ async function reiseEditor(el, r){
     if (p.fehler){ V.innerHTML = `<div class="hinweis schlecht">${esc(p.fehler)}</div>`; return; }
     const dauerMin = Math.round(p.dauer_s / 60);
     V.innerHTML = `${!p.suchen ? '<div class="hinweis schlecht">Mit diesen Angaben wird nichts abgefragt.</div>' : ""}
-      <div class="zahlen"><div><b>${p.paare.length}</b><span>${k.typ === "hopping" ? "Startdaten" : "Reisedaten (Abflug × Nächte)"}</span></div>
-        <div><b>${p.kombinationen}</b><span>${k.typ === "hopping" ? "Kombinationen" : "Varianten inkl. Routen"}</span></div><div><b>${p.suchen}</b><span>${k.typ === "hopping" ? "Google-Suchen" : k.typ === "gabel" ? `Abfragen (${p.raster} Preisgrafik + ${p.pruefungen}× Detail)` : `Abfragen (${p.raster} Raster + ${p.pruefungen}× Detail)`}</span></div>
+      <div class="zahlen"><div><b>${p.paare.length}</b><span>${k.typ === "hopping" ? "Startdaten" : k.typ === "oneway" ? "Abflugtage" : "Reisedaten (Abflug × Nächte)"}</span></div>
+        <div><b>${p.kombinationen}</b><span>${k.typ === "hopping" ? "Kombinationen" : "Varianten inkl. Routen"}</span></div><div><b>${p.suchen}</b><span>${k.typ === "hopping" ? "Google-Suchen" : ["gabel", "oneway"].includes(k.typ) ? `Abfragen (${p.raster} Preisgrafik + ${p.pruefungen}× Detail)` : `Abfragen (${p.raster} Raster + ${p.pruefungen}× Detail)`}</span></div>
         <div><b>${dauerMin >= 60 ? (dauerMin / 60).toFixed(1).replace(".", ",") + " h" : dauerMin + " min"}</b><span>${p.laeufe_noetig > 1 ? p.laeufe_noetig + " Läufe (Zeitlimit)" : "ca. Dauer"}</span></div></div>
       ${zeitleiste(k, p)}
       <p class="mut" style="font-size:12.5px;margin:8px 0 0">${esc(p.hinweis)} Abflug: ${p.abflug.map(esc).join(", ")}${k.typ === "hopping" ? ` · Startdaten im Abstand von ${p.schritt_tage} Tagen` : ""} (<a href="#/einstellungen">ändern</a>).</p>`;
@@ -550,14 +554,14 @@ function kalenderZeichnen(r, m){
   const link = x => x.url;
   const top = [...werte].sort((a, b) => a.preis - b.preis).slice(0, 10);
   $("#k-inhalt").innerHTML = `<p class="mut">Jeder Abflugtag × jede Reisedauer, ${eineRoute ? "für diese Route" : "jeweils die günstigste passende Route"}. Grün = günstig, rot = teuer (${eur(min)} – ${eur(max)}). ✓ = im Detail geprüft (Flugdauer, Umstiege); ohne ✓ = Preis aus dem Google-Datumsraster. Klick öffnet die Suche.</p>
-    <div class="tabelle-wrap"><table class="heat"><thead><tr><th>Abflug</th>${naechte.map(n => `<th>${n} N.</th>`).join("")}</tr></thead><tbody>` +
+    <div class="tabelle-wrap"><table class="heat"><thead><tr><th>Abflug</th>${naechte.map(n => `<th>${n ? n + " N." : "Preis (nur Hin)"}</th>`).join("")}</tr></thead><tbody>` +
     deps.map(d => `<tr><th style="text-align:left;white-space:nowrap">${WT[wt(d)]} ${fdl(d)}</th>${naechte.map(n => {
       const c = zelle[d + "|" + n];
       return c ? `<td class="w" style="background:${farbe(c.preis)};cursor:pointer;white-space:nowrap" title="${esc(c.orig + " → " + c.dest)} · ${fd(c.dep)}–${fd(c.ret)}${c.airline ? " · " + esc(c.airline) : ""} · Stand ${fzeit(c.abgefragt)}" onclick="window.open('${esc(link(c))}','_blank','noopener')">${eur(c.preis)}${c.geprueft ? " ✓" : ""}${eineRoute ? "" : `<br><span style="font-size:10.5px;opacity:.75">${esc(c.orig)}→${esc(c.dest)}</span>`}</td>` : "<td></td>";
     }).join("")}</tr>`).join("") + `</tbody></table></div>
     <h3>Günstigste Varianten</h3><div class="tabelle-wrap"><table><thead><tr><th>Route</th><th>Hin – Rück</th><th class="r">Nächte</th><th class="r">Preis</th><th class="r">Δ Schwelle</th><th>Hinflug</th><th>Rückflug</th><th>Airline</th><th>Stand</th><th></th></tr></thead><tbody>` +
-    top.map(a => `<tr><td>${route(a.orig, a.dest)}</td><td>${WT[wt(a.dep)]} ${fd(a.dep)} – ${WT[wt(a.ret)]} ${fd(a.ret)}</td><td class="r">${a.naechte}</td><td class="r preis ${a.unter ? "gut" : ""}">${eur(a.preis)}${a.geprueft ? " ✓" : ""}</td><td class="r">${abstand(a.preis, r.schwelle_eur)}</td>
-      <td>${a.geprueft ? fdauer(a.dauer_hin_min) + " · " + stopps(a.umstiege_hin) : '<span class="mut">ungeprüft</span>'}</td><td>${a.geprueft ? fdauer(a.dauer_rueck_min) + " · " + stopps(a.umstiege_rueck) : ""}</td>
+    top.map(a => `<tr><td>${route(a.orig, a.dest)}</td><td>${WT[wt(a.dep)]} ${fd(a.dep)}${a.naechte ? ` – ${WT[wt(a.ret)]} ${fd(a.ret)}` : " (nur Hin)"}</td><td class="r">${a.naechte || "–"}</td><td class="r preis ${a.unter ? "gut" : ""}">${eur(a.preis)}${a.geprueft ? " ✓" : ""}</td><td class="r">${abstand(a.preis, r.schwelle_eur)}</td>
+      <td>${a.geprueft ? fdauer(a.dauer_hin_min) + " · " + stopps(a.umstiege_hin) : '<span class="mut">ungeprüft</span>'}</td><td>${a.geprueft && a.dauer_rueck_min != null ? fdauer(a.dauer_rueck_min) + " · " + stopps(a.umstiege_rueck) : ""}</td>
       <td class="mut">${esc(a.airline)}</td><td class="mut">${alterText(alterH(a.abgefragt))}</td><td><a href="${esc(link(a))}" target="_blank" rel="noopener">Google ↗</a></td></tr>`).join("") + `</tbody></table></div>`;
 }
 
@@ -592,7 +596,7 @@ function preisTabelle(){
   const sp = (key, t, r) => `<th class="sort ${r ? "r" : ""}" onclick="PF.ab = PF.sort === '${key}' ? !PF.ab : true; PF.sort='${key}'; preisTabelle()">${t}${PF.sort === key ? (PF.ab ? " ▲" : " ▼") : ""}</th>`;
   $("#p-tab").innerHTML = `<p class="mut">${z.length} Verbindungen</p><div class="tabelle-wrap"><table><thead><tr>${sp("reise", "Reise")}${sp("orig", "Route")}${sp("dep", "Hin – Rück")}${sp("reisetage", "Nächte", 1)}${sp("preis", "Preis", 1)}${sp("delta", "Δ Schwelle", 1)}
     ${sp("dauer_hin_min", "Hinflug")}${sp("dauer_rueck_min", "Rückflug")}${sp("airline", "Airline")}${sp("abgefragt", "Stand")}<th></th></tr></thead><tbody>` +
-    (z.map(a => `<tr><td><a href="#/reisen/${a.reise_id}">${esc(a.reise)}</a></td><td>${route(a.orig, a.dest)}</td><td>${fd(a.dep)} – ${fd(a.ret)}</td><td class="r">${a.reisetage}</td>
+    (z.map(a => `<tr><td><a href="#/reisen/${a.reise_id}">${esc(a.reise)}</a></td><td>${route(a.orig, a.dest)}</td><td>${a.dep === a.ret ? fd(a.dep) + " (nur Hin)" : fd(a.dep) + " – " + fd(a.ret)}</td><td class="r">${a.dep === a.ret ? "–" : a.reisetage}</td>
       <td class="r preis ${a.delta != null && a.delta < 0 ? "gut" : ""}">${eur(a.preis)}</td><td class="r">${abstand(a.preis, a.schwelle)}</td>
       <td>${fdauer(a.dauer_hin_min)} · ${stopps(a.umstiege_hin)}</td><td>${fdauer(a.dauer_rueck_min)} · ${stopps(a.umstiege_rueck)}</td>
       <td class="mut">${esc(a.airline)}</td><td class="${alterH(a.abgefragt) > 36 ? "preis schlecht" : "mut"}" style="font-weight:400">${alterText(alterH(a.abgefragt))}</td>

@@ -66,7 +66,7 @@ def _fp_reise(r, e):
     de = lambda iso: dt.date.fromisoformat(iso).strftime("%d.%m.%Y")  # noqa: E731
     k = {"name": r.get("name"), "typ": r.get("typ") or "return", "ziele": r.get("ziele") or [],
          "zeitraum": f"{de(r['von'])}-{de(r['bis'])}",
-         "naechte": [int(r["naechte_min"]), int(r["naechte_max"])]}
+         "naechte": [int(r.get("naechte_min") or 0), int(r.get("naechte_max") or 0)]}
     if k["typ"] == "hopping":
         roh = r.get("min_aufenthalt_h") or []
         k["min_aufenthalt_h"] = [(roh[i] if i < len(roh) and roh[i] not in (None, "") else e["hopping_min_aufenthalt_h"])
@@ -96,6 +96,19 @@ def proben(r, e=None):
         dauer = suchen * 8.5
         info.update(varianten=len(paare), kacheln=0, pruefungen=0,
                     hinweis="Hopping: je Startdatum und Abflughafen wird jede Etappe einzeln gesucht (Schätzung).")
+    elif k["typ"] == "oneway":
+        erster = max(von, dt.date.today() + dt.timedelta(days=1))
+        tage = max(0, (bis - erster).days + 1)
+        routen = len(e["abflug"]) * len([x for z in k["ziele"] for x in z.split("/")])
+        kombis = tage * routen
+        grafiken = routen * max(1, math.ceil(tage / 50)) if tage else 0
+        pruef = min(kombis, routen + e.get("pruefen_top", 6)) if kombis else 0
+        suchen = grafiken + pruef
+        dauer = grafiken * 10 + pruef * 9
+        paare = [[(erster + dt.timedelta(days=i)).isoformat(), None] for i in range(tage)]
+        info.update(varianten=tage, kacheln=0, raster=grafiken, pruefungen=pruef,
+                    hinweis=f"Nur Hinflug: je Route eine Google-Preisgrafik ({grafiken} Abfragen) liefert den Preis jedes "
+                            f"Abflugtags im Fenster; die günstigsten Tage werden im Detail geprüft (Flugdauer, Umstiege).")
     elif k["typ"] == "gabel":
         nmin, nmax = k["naechte"]
         var = fp.varianten(von, bis, nmin, nmax)
