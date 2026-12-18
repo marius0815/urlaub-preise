@@ -91,13 +91,15 @@ const TFS_TPL = "CBwQAhoeEgoyMDI2LTA4LTA4agcIARIDRlJBcgcIARIDTUJBGh4SCjIwMjYtMDg
 const tfsB64 = b => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 function suchUrl(o, d, dep, ret){
   const t = [...atob(TFS_TPL.replace(/-/g, "+").replace(/_/g, "/") + "==")].map(c => c.charCodeAt(0));
+  const leg = (von, nach, datum) => { const l = t.slice(4, 36), put = (p, s) => [...s].forEach((c, j) => l[p + j] = c.charCodeAt(0));
+    put(4, datum); put(20, von); put(29, nach); return l; };
   if (d.includes("-")){  // Gabelflug "HIN-RUECK": Multi-City (wie flugpreise.search_url_kette)
     const [hin, rueck] = d.split("-");
-    const leg = (von, nach, datum) => { const l = t.slice(4, 36), put = (p, s) => [...s].forEach((c, j) => l[p + j] = c.charCodeAt(0));
-      put(4, datum); put(20, von); put(29, nach); return l; };
     return "https://www.google.com/travel/flights/search?tfs=" +
       tfsB64([...t.slice(0, 4), ...leg(o, hin, dep), ...leg(rueck, o, ret), ...t.slice(68, -1), 3]);
   }
+  if (dep === ret)  // nur Hinflug (wie flugpreise.search_url_oneway)
+    return "https://www.google.com/travel/flights/search?tfs=" + tfsB64([...t.slice(0, 4), ...leg(o, d, dep), ...t.slice(68, -1), 2]);
   const put = (pos, s) => [...s].forEach((c, j) => t[pos + j] = c.charCodeAt(0));
   put(8, dep); put(24, o); put(33, d); put(40, ret); put(56, d); put(65, o);
   return "https://www.google.com/travel/flights/search?tfs=" + tfsB64(t);
@@ -135,9 +137,10 @@ function kopf(titel, sub, zurueck, ohneSeg){
 function karte(v, mitKonst){
   return '<div class="card"><div>' +
     '<p class="t">' + esc(v.orig) + " &#8594; " + esc(v.dest) + (mitKonst ? " &middot; " + esc(v.konst) : "") + "</p>" +
-    '<p class="s">' + fd(v.dep) + "&ndash;" + fd(v.ret) + (v.reisetage ? " &middot; " + v.reisetage + " Tage" : "") + "</p>" +
+    '<p class="s">' + (v.dep === v.ret ? fd(v.dep) + " &middot; nur Hinflug" : fd(v.dep) + "&ndash;" + fd(v.ret) + (v.reisetage ? " &middot; " + v.reisetage + " Tage" : "")) + "</p>" +
     (v.etappen ? v.etappen.map(e => '<p class="s">' + esc(e.von) + " &#8594; " + esc(e.nach) + " " + fd(e.datum) + " &middot; " + eur(e.preis) + " (" + umst(e.umstiege) + ")</p>").join("") :
-      '<p class="s">Hin ' + fdau(v.dauer_hin_min) + " (" + umst(v.umstiege_hin) + ") &middot; R&uuml;ck " + fdau(v.dauer_rueck_min) + " (" + umst(v.umstiege_rueck) + ")</p>") +
+      '<p class="s">Hin ' + fdau(v.dauer_hin_min) + " (" + umst(v.umstiege_hin) + ")" +
+      (v.dauer_rueck_min == null ? "" : " &middot; R&uuml;ck " + fdau(v.dauer_rueck_min) + " (" + umst(v.umstiege_rueck) + ")") + "</p>") +
     '<p class="s">' + esc(v.airline || "") + (v.url ? ' &middot; <a class="link" href="' + esc(v.url) + '" target="_blank" rel="noopener">Suche &ouml;ffnen</a>' : "") + "</p>" +
     (v.abgefragt ? '<p class="s' + (alterH(v.abgefragt) > 36 ? " alt" : "") + '">Stand ' + alterTxt(v.abgefragt) + "</p>" : "") +
     (v.unter ? '<span class="badge">unter Schwelle</span>' : "") +
@@ -177,7 +180,7 @@ function vReise(i){
   const k = D.konstellationen[i];
   if(!k){ location.hash = "#reisen"; return; }
   const var_ = k.varianten || [];
-  kopf(k.name, (k.von ? fd(k.von) + "–" + fd(k.bis) + " · " + k.naechte[0] + "–" + k.naechte[1] + " Nächte" : "") + (k.schwelle ? " · Schwelle " + eur(k.schwelle) : ""), true, rTab !== "routen");
+  kopf(k.name, (k.von ? fd(k.von) + "–" + fd(k.bis) + " · " + (k.typ === "oneway" ? "nur Hinflug" : k.naechte[0] + "–" + k.naechte[1] + " Nächte") : "") + (k.schwelle ? " · Schwelle " + eur(k.schwelle) : ""), true, rTab !== "routen");
   const tabs = var_.length ? '<div class="tabs">' + [["routen","Je Route"],["kalender","Kalender"],["varianten","Varianten"]].map(t =>
     '<button class="chip' + (rTab === t[0] ? " on" : "") + '" onclick="rTab=\'' + t[0] + '\';vReise(' + i + ')">' + t[1] + "</button>").join("") + "</div>" : "";
   if(rTab === "kalender" && var_.length){ M.innerHTML = tabs + kalender(k, i); return; }
@@ -185,7 +188,7 @@ function vReise(i){
     const top = var_.slice().sort((a,b) => a.p - b.p).slice(0, 25);
     M.innerHTML = tabs + '<p class="hinweis">Günstigste Kombinationen aus Abflugtag, Reisedauer und Route. ✓ = im Detail geprüft (Flugdauer, Umstiege).</p>' +
       top.map(v => '<div class="card"><div><p class="t">' + esc(v.o) + " &#8594; " + esc(v.d) + "</p>" +
-        '<p class="s">' + WT[wt(v.dep)] + " " + fd(v.dep) + " – " + WT[wt(v.ret)] + " " + fd(v.ret) + " · " + v.n + " Nächte</p>" +
+        '<p class="s">' + WT[wt(v.dep)] + " " + fd(v.dep) + (v.n ? " – " + WT[wt(v.ret)] + " " + fd(v.ret) + " · " + v.n + " Nächte" : " · nur Hinflug") + "</p>" +
         '<p class="s">' + (v.g ? "✓ geprüft" : "ungeprüft (Datumsraster)") + " · " + alterTxt(v.a) + "</p></div>" +
         '<div class="preis"' + (k.schwelle && v.p < k.schwelle ? ' style="color:var(--ok-tx)"' : "") + ">" + eur(v.p) + "</div></div>").join("");
     return;
@@ -211,7 +214,7 @@ function kalender(k, i){
   const deps = [...new Set(w.map(v => v.dep))].sort(), ns = [...new Set(w.map(v => v.n))].sort((a,b) => a - b);
   const url = v => suchUrl(v.o, v.d, v.dep, v.ret);
   return filter +
-    '<div class="kalwrap"><table class="kal"><tr><th class="l">Abflug</th>' + ns.map(n => "<th>" + n + " N.</th>").join("") + "</tr>" +
+    '<div class="kalwrap"><table class="kal"><tr><th class="l">Abflug</th>' + ns.map(n => "<th>" + (n ? n + " N." : "Preis") + "</th>").join("") + "</tr>" +
     deps.map(d => '<tr><th class="l">' + WT[wt(d)] + " " + fd(d) + "</th>" + ns.map(n => { const v = z[d + "|" + n];
       return v ? '<td style="background:' + farbe(v.p) + '" onclick="window.open(\'' + esc(url(v)) + '\',\'_blank\')">' + Number(v.p).toLocaleString("de-DE") + (v.g ? "✓" : "") +
         (eineRoute ? "" : "<small>" + esc(v.o) + "→" + esc(v.d) + "</small>") + "</td>" : '<td class="x"></td>'; }).join("") + "</tr>").join("") +
