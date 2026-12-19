@@ -1283,7 +1283,9 @@ def main():
                     hinweis = f"Zeitlimit erreicht - {hinweis}"
                 if blockiert and status != "BLOCKIERT":
                     hinweis += f" | {blockiert} Abfragen ohne Ergebnis"
-            db.speichere_angebote(lauf_id, k.get("id"), funde)
+            verworfen = db.speichere_angebote(lauf_id, k.get("id"), funde)
+            if verworfen:
+                hinweis += f" | {len(verworfen)} Ausreisser verworfen (max {max(a['preis'] for a in verworfen)} EUR)"
             db.lauf_beenden(lauf_id, status if abfragen else "UEBERSPRUNGEN", abfragen, gueltige, blockiert,
                             bestf["preis"] if bestf else None, hinweis)
             if abfragen:

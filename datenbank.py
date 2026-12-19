@@ -456,10 +456,26 @@ def bereinige_laeufe():
                     (grenze,))
 
 
+AUSREISSER_FAKTOR = 3      # Preis > Faktor x Median der Reise (letzte 30 Tage) gilt als Ausreisser
+AUSREISSER_MIN_WERTE = 10  # erst ab so vielen Vergleichspreisen wird gefiltert
+
+
 def speichere_angebote(lauf_id, reise_id, angebote):
-    """Je abgefragter Kombination (Abflug, Ziel, Hin-, Rueckdatum) das beste gueltige Angebot."""
+    """Je abgefragter Kombination (Abflug, Ziel, Hin-, Rueckdatum) das beste gueltige Angebot.
+    Ausreisser (vermutlich Fehlpreise, z. B. Business statt Economy) werden verworfen.
+    Rueckgabe: Liste der verworfenen Angebote."""
     t = jetzt()
     with closing(verbinde()) as con, con:
+        grenze = (dt.datetime.now() - dt.timedelta(days=30)).isoformat(timespec="seconds")
+        ref = [r[0] for r in con.execute("SELECT preis FROM angebote WHERE reise_id = ? AND abgefragt >= ?",
+                                         (reise_id, grenze))] + [a["preis"] for a in angebote]
+        verworfen = []
+        if len(ref) >= AUSREISSER_MIN_WERTE:
+            ref.sort()
+            n = len(ref)
+            median = ref[n // 2] if n % 2 else (ref[n // 2 - 1] + ref[n // 2]) / 2
+            verworfen = [a for a in angebote if a["preis"] > AUSREISSER_FAKTOR * median]
+            angebote = [a for a in angebote if a["preis"] <= AUSREISSER_FAKTOR * median]
         con.executemany("""INSERT INTO angebote (lauf_id, reise_id, abgefragt, orig, dest, dep, ret, preis, dauer_hin_min,
                            dauer_rueck_min, umstiege_hin, umstiege_rueck, airline, url, etappen)
                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -468,6 +484,7 @@ def speichere_angebote(lauf_id, reise_id, angebote):
                           a.get("umstiege_rueck"), a.get("airline") or "", a.get("url") or "",
                           json.dumps(a["etappen"], ensure_ascii=False) if a.get("etappen") else None)
                          for a in angebote])
+    return verworfen
 
 
 def speichere_raster(lauf_id, reise_id, zellen):
